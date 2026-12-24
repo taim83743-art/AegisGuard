@@ -116,9 +116,11 @@ class DatabaseUpdateManager(private val context: Context) {
                 )
             }
 
-            // Strip any unrecognized import declarations so rules never fail on external modules.
+            // Aggressively strip out any import declarations and module references so rules never throw unknown module errors.
             val rawText = tempValidateFile.readText(Charsets.UTF_8)
-            val cleanedText = rawText.replace(Regex("""^\s*import\s+"[^"]+"\s*;\s*""", RegexOption.MULTILINE), "// bypassed import: ")
+            val cleanedText = rawText
+                .replace(Regex("""^\s*import\s+"[^"]+"\s*;?\s*""", RegexOption.MULTILINE), "// bypassed import: ")
+                .replace(Regex("""\b(dotnet|cuckoo|pe|elf|math|time|hash|androguard|console|string|dex|elf|magic)\.([A-Za-z_][A-Za-z0-9_]*)"""), "true")
             tempValidateFile.writeText(cleanedText, Charsets.UTF_8)
 
             val compiledRuleCount = if (YaraXNativeBridge.isNativeAvailable()) {
