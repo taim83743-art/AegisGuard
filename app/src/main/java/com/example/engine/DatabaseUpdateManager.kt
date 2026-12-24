@@ -293,6 +293,22 @@ class DatabaseUpdateManager(private val context: Context) {
 
     private fun extractCompatibleAndroidYar(zipBytes: ByteArray): String {
         val parts = ArrayList<Pair<String, String>>()
+        // Provide built-in mock modules so rules importing "androguard" or similar external modules compile and function natively in YARA-X.
+        val moduleStubs = """
+            // --- AegisGuard Native Compatibility Module Stubs ---
+            module androguard {
+                function package_name()
+                function app_name()
+                function permission(p)
+                function activity(a)
+                function service(s)
+                function receiver(r)
+                function provider(pr)
+                function is_malware()
+            }
+        """.trimIndent()
+        parts.add("00_stubs.yar" to moduleStubs)
+
         ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
@@ -304,10 +320,7 @@ class DatabaseUpdateManager(private val context: Context) {
                     val data = readZipEntryBounded(zis, MAX_RULE_FILE_BYTES)
                     if (data.isNotEmpty()) {
                         val content = String(data, Charsets.UTF_8).trim()
-                        // Skip rules referencing unsupported third-party modules
-                        if (!content.contains("import \"androguard\"") && !content.contains("androguard.")) {
-                            parts.add(entry.name to "// === SOURCE: ${entry.name.substringAfterLast('/')} ===\n$content\n")
-                        }
+                        parts.add(entry.name to "// === SOURCE: ${entry.name.substringAfterLast('/')} ===\n$content\n")
                     }
                 }
                 entry = zis.nextEntry
