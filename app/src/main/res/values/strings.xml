@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">AegisGuard</string>
+    <string name="notification_channel_scan_name">Scan Progress</string>
+    <string name="notification_channel_scan_desc">Shows real-time status while your device is being scanned.</string>
+    <string name="notification_channel_alerts_name">Security Alerts</string>
+    <string name="notification_channel_alerts_desc">Notifies you when threats are found or a newly installed app needs review.</string>
+    <string name="notification_channel_updates_name">Database Updates</string>
+    <string name="notification_channel_updates_desc">Notifies you when signature database updates complete or fail.</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "AegisGuard",
+  "description": "Mobile antivirus and malware scanner with real signature-based detection, live database updates, quarantine, and safe threat removal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,181 @@
+name: Build & Publish Android Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    name: Test, Build APK & Publish Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Cache Robolectric Android SDK jars
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml', 'app/src/test/resources/robolectric.properties') }}
+          restore-keys: robolectric-${{ runner.os }}-
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Ensure Android SDK 37.0 and licenses are ready
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            PACKAGES=()
+            [ -d "$SDK_ROOT/platforms/android-37.0" ] || PACKAGES+=("platforms;android-37.0")
+            [ -d "$SDK_ROOT/build-tools/37.0.0" ] || PACKAGES+=("build-tools;37.0.0")
+            if [ "${#PACKAGES[@]}" -gt 0 ]; then
+              echo "Installing missing Android SDK packages: ${PACKAGES[*]}"
+              "$SDKMANAGER" "${PACKAGES[@]}" "platform-tools"
+            fi
+          fi
+
+      - name: Ensure Gradle wrapper is executable
+        run: chmod +x ./gradlew
+
+      - name: Ensure debug keystore exists for debug signingConfig
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f "debug.keystore" ]; then
+            if [ -f "debug.keystore.base64" ] && [ -s "debug.keystore.base64" ]; then
+              tr -d '\r\n ' < debug.keystore.base64 | base64 --decode > debug.keystore
+              echo "Restored debug.keystore from debug.keystore.base64."
+            else
+              keytool -genkeypair \
+                -keystore debug.keystore \
+                -storepass android \
+                -keypass android \
+                -alias androiddebugkey \
+                -dname "CN=Android Debug,O=AegisGuard,C=US" \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000
+              echo "Generated temporary debug.keystore."
+            fi
+          fi
+
+      - name: Prepare optional release signing keystore
+        id: signing
+        shell: bash
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > my-upload-key.jks
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+            echo "Release signing enabled."
+          else
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets not set; building signed debug APK."
+          fi
+
+      - name: Run unit tests & build Android APK
+        shell: bash
+        env:
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ "${{ steps.signing.outputs.mode }}" = "release" ]; then
+            ./gradlew :app:testDebugUnitTest :app:assembleRelease --build-cache --no-daemon --stacktrace
+            APK_SRC="$(find app/build/outputs/apk/release -name '*.apk' ! -name '*-unaligned*' | sort | head -n 1)"
+            SUFFIX=""
+          else
+            ./gradlew :app:testDebugUnitTest :app:assembleDebug --build-cache --no-daemon --stacktrace
+            APK_SRC="$(find app/build/outputs/apk/debug -name '*.apk' ! -name '*-unaligned*' | sort | head -n 1)"
+            SUFFIX="-debug"
+          fi
+          test -n "$APK_SRC" && test -f "$APK_SRC"
+          echo "APK_SRC=$APK_SRC" >> "$GITHUB_ENV"
+          echo "APK_SUFFIX=$SUFFIX" >> "$GITHUB_ENV"
+
+      - name: Determine release version & prepare artifacts
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION_NAME="$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+          if [ -z "$VERSION_NAME" ]; then
+            VERSION_NAME="1.0.0"
+          fi
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+            RELEASE_TITLE="AegisGuard ${TAG_NAME}"
+            PRERELEASE="false"
+          else
+            TAG_NAME="v${VERSION_NAME}-build.${GITHUB_RUN_NUMBER}"
+            RELEASE_TITLE="AegisGuard v${VERSION_NAME} (Build ${GITHUB_RUN_NUMBER})"
+            PRERELEASE="false"
+          fi
+          OUT_APK="dist/AegisGuard-${TAG_NAME}-arm64-v8a${APK_SUFFIX}.apk"
+          cp "$APK_SRC" "$OUT_APK"
+          (cd dist && sha256sum "$(basename "$OUT_APK")" > "$(basename "$OUT_APK").sha256")
+          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "release_title=$RELEASE_TITLE" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
+          ls -lh dist/
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aegisguard-apk-${{ steps.meta.outputs.tag_name }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          name: ${{ steps.meta.outputs.release_title }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            dist/*.apk
+            dist/*.sha256
+          body: |
+            Automated Android APK release for **AegisGuard** (`arm64-v8a`).
+
+            - **Signing Mode:** `${{ steps.signing.outputs.mode }}`
+            - **Commit:** `${{ github.sha }}`
+            - **Checksum:** Included as `.sha256` alongside the APK.
