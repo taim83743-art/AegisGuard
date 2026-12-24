@@ -11,20 +11,23 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.InsertDriveFile
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Shield
@@ -177,7 +180,7 @@ fun ActivityScreen(
             title = { Text("Restore File?") },
             text = { Text("Only restore \"${item.displayTitle}\" if you trust it.\n\nPath: ${item.originalPath}") },
             confirmButton = {
-                Button(shapes = ButtonDefaults.shapes(), onClick = {
+                Button(shapes = com.example.ui.components.expressiveButtonShapes(), onClick = {
                     onRestoreQuarantine(item)
                     pendingRestore = null
                 }) { Text("Restore") }
@@ -193,7 +196,7 @@ fun ActivityScreen(
             text = { Text("Permanently remove \"${item.fileName}\" from quarantine?") },
             confirmButton = {
                 Button(
-                    shapes = ButtonDefaults.shapes(),
+                    shapes = com.example.ui.components.expressiveButtonShapes(),
                     onClick = {
                         onDeleteQuarantine(item)
                         pendingQuarantineDelete = null
@@ -287,7 +290,7 @@ private fun ThreatsTabContent(
         ) {
             Button(
                 onClick = onRemoveClick,
-                shapes = ButtonDefaults.shapes(),
+                shapes = com.example.ui.components.expressiveButtonShapes(),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp, vertical = 14.dp)
@@ -367,18 +370,32 @@ private fun ThreatItemCard(
                         }
                     }
                     Spacer(modifier = Modifier.height(6.dp))
-                    Text(threat.displayTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = threat.appLabel?.takeIf { it.isNotBlank() } ?: threat.displayTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (!threat.packageName.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Package: ${threat.packageName}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     Spacer(modifier = Modifier.height(4.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            imageVector = if (!threat.packageName.isNullOrBlank()) Icons.Rounded.Android else Icons.Rounded.InsertDriveFile,
+                            imageVector = if (!threat.packageName.isNullOrBlank()) Icons.Rounded.Android else Icons.Rounded.Description,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(5.dp))
                         Text(
-                            text = threat.appLabel ?: FormatUtils.shortPath(threat.filePath, 46),
+                            text = "Rule: ${threat.signature} · ${FormatUtils.shortPath(threat.filePath, 42)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2,
@@ -482,13 +499,13 @@ private fun QuarantineTabContent(
                     Text("${FormatUtils.formatBytes(item.sizeBytes)} · ${FormatUtils.formatCompactTimestamp(item.quarantinedAtMs)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(modifier = Modifier.height(12.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedButton(shapes = ButtonDefaults.shapes(), onClick = { onRestoreClick(item) }, modifier = Modifier.weight(1f).height(50.dp)) {
+                        OutlinedButton(shapes = com.example.ui.components.expressiveButtonShapes(), onClick = { onRestoreClick(item) }, modifier = Modifier.weight(1f).height(50.dp)) {
                             Icon(Icons.Rounded.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Restore")
                         }
                         Button(
-                            shapes = ButtonDefaults.shapes(),
+                            shapes = com.example.ui.components.expressiveButtonShapes(),
                             onClick = { onDeleteClick(item) },
                             modifier = Modifier.weight(1f).height(50.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = sec.threat, contentColor = Color.White)
@@ -513,15 +530,19 @@ fun ThreatRemovalConfirmationDialog(
     canElevateWithShizukuOrRoot: Boolean,
     elevatedChannelLabel: String,
     onToggleThreat: (Long) -> Unit,
+    onSelectAll: () -> Unit = {},
+    onClearSelection: () -> Unit = {},
     onDismiss: () -> Unit,
     onConfirm: (quarantineFiles: Boolean, useElevatedRemoval: Boolean) -> Unit
 ) {
     val sec = LocalSecurityColors.current
     var useQuarantine by remember { mutableStateOf(true) }
     var useElevated by remember { mutableStateOf(false) }
+    val removableThreats = threats.filter { !it.isSystemProtected }
     val selectedList = threats.filter { it.id in selectedIds }
     val hasFiles = selectedList.any { it.packageName.isNullOrBlank() && !it.isSystemProtected }
     val hasApps = selectedList.any { !it.packageName.isNullOrBlank() }
+    val allSelected = removableThreats.isNotEmpty() && removableThreats.all { it.id in selectedIds }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -529,40 +550,81 @@ fun ThreatRemovalConfirmationDialog(
         title = { Text("Confirm Threat Removal") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "Select exactly which items to remove. Nothing is deleted without your confirmation.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                LazyColumn(
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${selectedList.size} of ${threats.size} selected",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    TextButton(
+                        onClick = { if (allSelected) onClearSelection() else onSelectAll() },
+                        modifier = Modifier.testTag("confirm_select_all_button")
+                    ) {
+                        Text(if (allSelected) "Clear All" else "Select All")
+                    }
+                }
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height((selectedList.size.coerceAtMost(4) * 56).coerceAtLeast(108).dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                        .heightIn(min = 72.dp, max = 250.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(threats, key = { it.id }) { threat ->
-                        Row(
+                    threats.forEach { threat ->
+                        val isSelected = threat.id in selectedIds
+                        val selectable = !threat.isSystemProtected || (useElevated && canElevateWithShizukuOrRoot)
+                        Surface(
+                            onClick = { onToggleThreat(threat.id) },
+                            enabled = selectable,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                .clickable(enabled = !threat.isSystemProtected) { onToggleThreat(threat.id) }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                                .testTag("confirm_threat_row_${threat.id}"),
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isSelected) sec.threatContainer else MaterialTheme.colorScheme.surfaceContainerHigh
                         ) {
-                            Checkbox(
-                                checked = threat.id in selectedIds,
-                                enabled = !threat.isSystemProtected,
-                                onCheckedChange = { onToggleThreat(threat.id) }
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(threat.appLabel ?: threat.displayTitle, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(
-                                    text = if (!threat.packageName.isNullOrBlank()) "App · Uninstall confirmation" else FormatUtils.shortPath(threat.filePath, 38),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = isSelected,
+                                    enabled = selectable,
+                                    onCheckedChange = { onToggleThreat(threat.id) },
+                                    modifier = Modifier.testTag("confirm_threat_checkbox_${threat.id}")
                                 )
+                                Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
+                                    Text(
+                                        text = threat.appLabel?.takeIf { it.isNotBlank() } ?: threat.displayTitle,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = if (!threat.packageName.isNullOrBlank()) {
+                                            threat.packageName
+                                        } else {
+                                            FormatUtils.shortPath(threat.filePath, 38)
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "Rule: ${threat.signature}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
                     }
@@ -599,7 +661,7 @@ fun ThreatRemovalConfirmationDialog(
         },
         confirmButton = {
             Button(
-                shapes = ButtonDefaults.shapes(),
+                shapes = com.example.ui.components.expressiveButtonShapes(),
                 onClick = { onConfirm(useQuarantine, useElevated) },
                 enabled = selectedList.isNotEmpty(),
                 colors = ButtonDefaults.buttonColors(containerColor = sec.threat, contentColor = Color.White),

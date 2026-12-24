@@ -1,0 +1,33 @@
+[package]
+name = "aegis_yarax"
+version = "1.25.0"
+edition = "2021"
+
+[lib]
+name = "aegis_yarax"
+crate-type = ["cdylib"]
+
+[dependencies]
+jni = "0.21"
+yara-x = { version = "=1.25.0", default-features = false, features = [
+    "exact-atoms",
+    "fast-regexp",
+    "constant-folding",
+    "pulley",
+    "console-module",
+    "cuckoo-module",
+    "dex-module",
+    "elf-module",
+    "hash-module",
+    "math-module",
+    "pe-module",
+    "string-module",
+    "time-module",
+    "zip-module",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -7,33 +7,34 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.zip.ZipInputStream
 
 /**
- * Real signature database updater using legitimate upstream mirrors supported by the engine.
- * Verifies archive headers and payload MD5 checksums before atomic installation.
- * Never fabricates versions, signature counts, or success statuses.
- *
- * Adapted and improved from ClamGuard's DatabaseUpdateRunner (GPL-2.0).
+ * Manages importing and updating VirusTotal YARA-X rules (`.yar` / `.yara` formats)
+ * validated in `cacheDir/temp_validate.yar` before saving into `files/customrules/custom_rules.yar`
+ * and pre-compiling to `files/customrules/compiled.yarc`.
  */
 class DatabaseUpdateManager(private val context: Context) {
 
     companion object {
-        private const val MIRROR_BASE_URL = "https://database.clamav.net/"
-        private const val ENGINE_USER_AGENT = "ClamAV/1.4.2 (OS: linux-gnu, ARCH: aarch64, CPU: aarch64)"
-        private const val CONNECT_TIMEOUT_MS = 30_000
-        private const val READ_TIMEOUT_MS = 180_000
-        private const val BUFFER_SIZE = 65_536
+        private const val USER_AGENT = "AegisGuard-YaraX-Updater/1.0"
+        private const val CONNECT_TIMEOUT_MS = 25_000
+        private const val READ_TIMEOUT_MS = 90_000
+        private const val MAX_ARCHIVE_BYTES = 24 * 1024 * 1024
+        private const val MAX_RULE_FILE_BYTES = 16 * 1024 * 1024
+        private const val BUFFER_SIZE = 32_768
     }
 
     fun getCurrentStatus(): DatabaseStatus {
         runCatching { RuntimeAssetsManager.ensureInstalled(context) }
-        return SignatureDatabaseParser.inspectLocalDatabase(RuntimeAssetsManager.getDatabaseDir(context))
+        return SignatureDatabaseParser.inspectLocalDatabase(RuntimeAssetsManager.getYaraRulesDir(context))
     }
 
     fun isWifiConnected(): Boolean {
@@ -51,6 +52,131 @@ class DatabaseUpdateManager(private val context: Context) {
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
+    /**
+     * Imports a user-selected `.yar` or `.yara` rules file:
+     *  1. Streams into `File(context.cacheDir, "temp_validate.yar")`.
+     *  2. Validates & compiles via VirusTotal YARA-X (`yara_x::Compiler`) before saving.
+     *  3. On failure: deletes `temp_validate.yar`, preserves existing `/files/customrules/`,
+     *     and returns the exact YARA-X compiler error message and line number.
+     *  4. On success: writes `File(context.filesDir, "customrules/custom_rules.yar")` and
+     *     `File(context.filesDir, "customrules/compiled.yarc")` and removes the temp cache file.
+     */
+    suspend fun importLocalDatabase(uri: Uri): DbUpdateResult = withContext(Dispatchers.IO) {
+        runCatching { RuntimeAssetsManager.ensureInstalled(context) }
+        val displayName = resolveFileName(uri) ?: RuntimeAssetsManager.CUSTOM_RULES_FILE_NAME
+        val safeName = displayName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val ext = safeName.substringAfterLast('.', "").lowercase()
+        if (ext !in SignatureDatabaseParser.ALLOWED_RULE_EXTENSIONS) {
+            return@withContext DbUpdateResult(
+                success = false,
+                updated = false,
+                upToDate = false,
+                summary = "Unsupported Rule Format",
+                errorDetail = "Selected file \"$safeName\" is not a .yar or .yara file.\n\nPlease choose a valid YARA-X rules file ending in .yar or .yara."
+            )
+        }
+
+        val rulesDir = RuntimeAssetsManager.getYaraRulesDir(context)
+        if (!rulesDir.exists()) rulesDir.mkdirs()
+
+        val destFile = RuntimeAssetsManager.getCustomRulesFile(context)
+        val cacheYarcFile = RuntimeAssetsManager.getCompiledYarcFile(context)
+        val tempValidateFile = RuntimeAssetsManager.getTempValidateFile(context)
+        val tempYarcFile = File(context.cacheDir, "temp_validate.yarc")
+
+        try {
+            tempValidateFile.delete()
+            tempYarcFile.delete()
+
+            val stream = context.contentResolver.openInputStream(uri)
+                ?: throw IOException("Unable to open selected rules file.")
+            stream.use { input ->
+                FileOutputStream(tempValidateFile).use { output ->
+                    val buf = ByteArray(BUFFER_SIZE)
+                    var read: Int
+                    var total = 0L
+                    while (input.read(buf).also { read = it } != -1) {
+                        total += read
+                        if (total > MAX_RULE_FILE_BYTES) {
+                            throw IOException("Rules file exceeds maximum allowed size (16 MB).")
+                        }
+                        output.write(buf, 0, read)
+                    }
+                    output.fd.sync()
+                }
+            }
+
+            if (!tempValidateFile.isFile || tempValidateFile.length() == 0L) {
+                return@withContext DbUpdateResult(
+                    success = false,
+                    updated = false,
+                    upToDate = false,
+                    summary = "Empty Rules File",
+                    errorDetail = "\"$safeName\" is empty (0 bytes). Existing rules in /files/customrules/ were not modified."
+                )
+            }
+
+            val compiledRuleCount = if (YaraXNativeBridge.isNativeAvailable()) {
+                val compiled = YaraXNativeBridge.compileYarFile(tempValidateFile, tempYarcFile)
+                if (compiled.isFailure) {
+                    val err = compiled.exceptionOrNull()?.message ?: "YARA-X compilation failed."
+                    return@withContext DbUpdateResult(
+                        success = false,
+                        updated = false,
+                        upToDate = false,
+                        summary = "YARA-X Compilation Error",
+                        errorDetail = err
+                    )
+                }
+                compiled.getOrDefault(0)
+            } else {
+                val parsedCount = SignatureDatabaseParser.countRulesInFile(tempValidateFile).toInt()
+                if (parsedCount <= 0) {
+                    return@withContext DbUpdateResult(
+                        success = false,
+                        updated = false,
+                        upToDate = false,
+                        summary = "Invalid YARA Rules File",
+                        errorDetail = "No valid YARA rule definitions were found in \"$safeName\"."
+                    )
+                }
+                parsedCount
+            }
+
+            installAtomically(tempValidateFile, destFile)
+            if (tempYarcFile.isFile && tempYarcFile.length() > 0L) {
+                installAtomically(tempYarcFile, cacheYarcFile)
+            }
+            RuntimeAssetsManager.invalidateEngineCache()
+            if (YaraXNativeBridge.isNativeAvailable()) {
+                YaraXNativeBridge.ensureDirectoryRulesLoaded(rulesDir, cacheYarcFile)
+            }
+
+            DbUpdateResult(
+                success = true,
+                updated = true,
+                upToDate = false,
+                summary = "Imported $compiledRuleCount rule(s) to files/customrules/custom_rules.yar",
+                changedComponents = listOf(RuntimeAssetsManager.CUSTOM_RULES_FILE_NAME)
+            )
+        } catch (e: Exception) {
+            DbUpdateResult(
+                success = false,
+                updated = false,
+                upToDate = false,
+                summary = "Import Failed",
+                errorDetail = e.message ?: "Unable to import YARA rules file."
+            )
+        } finally {
+            tempValidateFile.delete()
+            tempYarcFile.delete()
+        }
+    }
+
+    /**
+     * Downloads public Android `.yar` rules, validates via `cacheDir/temp_validate.yar`
+     * with VirusTotal YARA-X, and saves to `files/customrules/custom_rules.yar` + `compiled.yarc`.
+     */
     suspend fun updateFromMirror(
         wifiOnly: Boolean,
         onProgress: (DbUpdateProgress) -> Unit
@@ -61,7 +187,7 @@ class DatabaseUpdateManager(private val context: Context) {
                 updated = false,
                 upToDate = false,
                 summary = "No internet connection",
-                errorDetail = "Connect to a network and try again."
+                errorDetail = "Connect to the internet or import a local .yar / .yara rules file."
             )
         }
         if (wifiOnly && !isWifiConnected()) {
@@ -70,261 +196,192 @@ class DatabaseUpdateManager(private val context: Context) {
                 updated = false,
                 upToDate = false,
                 summary = "Waiting for Wi-Fi",
-                errorDetail = "Wi-Fi-only updates are enabled in settings. Connect to Wi-Fi or turn off that restriction."
+                errorDetail = "Wi-Fi-only downloads are enabled in settings."
             )
         }
 
-        runCatching { RuntimeAssetsManager.ensureInstalled(context) }.onFailure { err ->
-            return@withContext DbUpdateResult(
-                success = false,
-                updated = false,
-                upToDate = false,
-                summary = "Runtime setup failed",
-                errorDetail = err.message ?: "Unable to prepare local database directory."
-            )
-        }
-
-        val dbDir = RuntimeAssetsManager.getDatabaseDir(context)
-        dbDir.mkdirs()
-
-        val changed = mutableListOf<String>()
-        val skippedCurrent = mutableListOf<String>()
-
-        for (spec in SignatureDatabaseParser.STANDARD_DATABASES) {
-            onProgress(DbUpdateProgress.Checking(spec.displayName))
-            val destFile = File(dbDir, spec.fileName)
-            val tmpFile = File(dbDir, "${spec.fileName}.tmp")
-            val urlStr = MIRROR_BASE_URL + spec.fileName
-
-            try {
-                val remoteHeader = fetchRemoteHeader(urlStr)
-                val localHeader = SignatureDatabaseParser.readLocalHeader(destFile)
-
-                if (remoteHeader != null && localHeader != null && localHeader.version >= remoteHeader.version) {
-                    skippedCurrent.add(spec.displayName)
-                    continue
-                }
-
-                downloadWithProgress(
-                    urlStr = urlStr,
-                    tmpFile = tmpFile,
-                    componentName = spec.displayName,
-                    onProgress = onProgress
-                )
-
-                onProgress(DbUpdateProgress.Verifying(spec.displayName))
-                val verifyResult = SignatureDatabaseParser.verifyArchiveIntegrity(tmpFile)
-                if (verifyResult.isFailure) {
-                    tmpFile.delete()
-                    val reason = verifyResult.exceptionOrNull()?.message ?: "Integrity check failed"
-                    return@withContext DbUpdateResult(
-                        success = false,
-                        updated = changed.isNotEmpty(),
-                        upToDate = false,
-                        summary = "Verification failed for ${spec.displayName}",
-                        changedComponents = changed,
-                        errorDetail = reason
-                    )
-                }
-
-                installAtomically(tmpFile, destFile)
-                changed.add(spec.displayName)
-            } catch (e: IOException) {
-                tmpFile.delete()
-                return@withContext DbUpdateResult(
-                    success = false,
-                    updated = changed.isNotEmpty(),
-                    upToDate = false,
-                    summary = "Update failed for ${spec.displayName}",
-                    changedComponents = changed,
-                    errorDetail = sanitizeMirrorError(e.message ?: "Network error while downloading definitions.")
-                )
-            }
-        }
-
-        onProgress(DbUpdateProgress.Idle)
-        val updated = changed.isNotEmpty()
-        val summary = if (updated) {
-            "Updated: ${changed.joinToString(", ")}"
-        } else {
-            "All signature databases are up to date"
-        }
-
-        DbUpdateResult(
-            success = true,
-            updated = updated,
-            upToDate = !updated,
-            summary = summary,
-            changedComponents = changed
-        )
-    }
-
-    /**
-     * Imports a user-selected local signature database file (.cvd, .cld, .hdb, .ndb, .ldb)
-     * with format and checksum verification before installation.
-     */
-    suspend fun importLocalDatabase(uri: Uri): DbUpdateResult = withContext(Dispatchers.IO) {
         runCatching { RuntimeAssetsManager.ensureInstalled(context) }
-        val dbDir = RuntimeAssetsManager.getDatabaseDir(context)
-        dbDir.mkdirs()
+        val rulesDir = RuntimeAssetsManager.getYaraRulesDir(context)
+        if (!rulesDir.exists()) rulesDir.mkdirs()
 
-        val displayName = resolveFileName(uri) ?: "imported_signatures.cvd"
-        val safeName = displayName.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val ext = safeName.substringAfterLast('.', "").lowercase()
-        val allowed = setOf("cvd", "cld", "cud", "hdb", "hdu", "mdb", "mdu", "ndb", "ndu", "ldb", "ldu", "sdb")
-        if (ext !in allowed) {
-            return@withContext DbUpdateResult(
-                success = false,
-                updated = false,
-                upToDate = false,
-                summary = "Unsupported file type",
-                errorDetail = "Select a valid signature archive or rule file (.cvd, .cld, .hdb, .ndb, .ldb)."
-            )
-        }
-
-        val tmpFile = File(dbDir, "$safeName.tmp")
-        val destFile = File(dbDir, safeName)
+        val destFile = RuntimeAssetsManager.getCustomRulesFile(context)
+        val cacheYarcFile = RuntimeAssetsManager.getCompiledYarcFile(context)
+        val tempValidateFile = RuntimeAssetsManager.getTempValidateFile(context)
+        val tempYarcFile = File(context.cacheDir, "temp_validate.yarc")
 
         try {
-            val stream = context.contentResolver.openInputStream(uri)
-                ?: throw IOException("Unable to open selected file.")
-            stream.use { input ->
-                FileOutputStream(tmpFile).use { output ->
-                    input.copyTo(output, BUFFER_SIZE)
-                    output.fd.sync()
-                }
-            }
+            val componentName = "Android YARA Rules"
+            onProgress(DbUpdateProgress.Checking(componentName))
+            val archiveBytes = downloadArchive(
+                SignatureDatabaseParser.OFFICIAL_YARA_RULES_ZIP_URL,
+                componentName,
+                onProgress
+            )
+            onProgress(DbUpdateProgress.Verifying(componentName))
 
-            if (ext == "cvd" || ext == "cld" || ext == "cud") {
-                val verification = SignatureDatabaseParser.verifyArchiveIntegrity(tmpFile)
-                if (verification.isFailure) {
-                    tmpFile.delete()
-                    return@withContext DbUpdateResult(
-                        success = false,
-                        updated = false,
-                        upToDate = false,
-                        summary = "Verification failed",
-                        errorDetail = verification.exceptionOrNull()?.message ?: "File failed integrity verification."
-                    )
-                }
-            } else if (!SignatureDatabaseParser.isValidImportCandidate(tmpFile)) {
-                tmpFile.delete()
+            val extractedYar = extractCompatibleAndroidYar(archiveBytes)
+            if (extractedYar.isBlank()) {
                 return@withContext DbUpdateResult(
                     success = false,
                     updated = false,
                     upToDate = false,
-                    summary = "Invalid signature file",
-                    errorDetail = "The selected file is empty or unreadable."
+                    summary = "No compatible rules found",
+                    errorDetail = "Downloaded archive did not contain YARA-X compatible rules."
                 )
             }
 
-            installAtomically(tmpFile, destFile)
+            tempValidateFile.writeText(extractedYar, Charsets.UTF_8)
+
+            val compiledCount = if (YaraXNativeBridge.isNativeAvailable()) {
+                val res = YaraXNativeBridge.compileYarFile(tempValidateFile, tempYarcFile)
+                if (res.isFailure) {
+                    val err = res.exceptionOrNull()?.message ?: "YARA-X compilation failed."
+                    return@withContext DbUpdateResult(
+                        success = false,
+                        updated = false,
+                        upToDate = false,
+                        summary = "Downloaded rules failed YARA-X verification",
+                        errorDetail = err
+                    )
+                }
+                res.getOrDefault(0)
+            } else {
+                SignatureDatabaseParser.countRulesInFile(tempValidateFile).toInt()
+            }
+
+            installAtomically(tempValidateFile, destFile)
+            if (tempYarcFile.isFile && tempYarcFile.length() > 0L) {
+                installAtomically(tempYarcFile, cacheYarcFile)
+            }
+            RuntimeAssetsManager.invalidateEngineCache()
+            if (YaraXNativeBridge.isNativeAvailable()) {
+                YaraXNativeBridge.ensureDirectoryRulesLoaded(rulesDir, cacheYarcFile)
+            }
+            onProgress(DbUpdateProgress.Idle)
+
             DbUpdateResult(
                 success = true,
                 updated = true,
                 upToDate = false,
-                summary = "Imported $safeName successfully",
-                changedComponents = listOf(safeName)
+                summary = "Saved $compiledCount YARA-X rule(s) to files/customrules/custom_rules.yar",
+                changedComponents = listOf(RuntimeAssetsManager.CUSTOM_RULES_FILE_NAME)
             )
-        } catch (e: Exception) {
-            tmpFile.delete()
+        } catch (e: IOException) {
+            onProgress(DbUpdateProgress.Idle)
             DbUpdateResult(
                 success = false,
                 updated = false,
                 upToDate = false,
-                summary = "Import failed",
-                errorDetail = e.message ?: "Unable to copy database file."
+                summary = "Download failed",
+                errorDetail = e.message ?: "Network error while downloading rules."
             )
-        }
-    }
-
-    private fun fetchRemoteHeader(urlStr: String): SignatureDatabaseParser.ArchiveHeader? {
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = openConnection(urlStr).apply {
-                setRequestProperty("Range", "bytes=0-${SignatureDatabaseParser.HEADER_SIZE_BYTES - 1}")
-                requestMethod = "GET"
-            }
-            conn.connect()
-            val code = conn.responseCode
-            if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) {
-                return null
-            }
-            val header = ByteArray(SignatureDatabaseParser.HEADER_SIZE_BYTES)
-            var readTotal = 0
-            conn.inputStream.use { input ->
-                while (readTotal < header.size) {
-                    val n = input.read(header, readTotal, header.size - readTotal)
-                    if (n < 0) break
-                    readTotal += n
-                }
-            }
-            SignatureDatabaseParser.parseHeaderBytes(header.copyOf(readTotal))
-        } catch (_: Exception) {
-            null
         } finally {
-            conn?.disconnect()
+            tempValidateFile.delete()
+            tempYarcFile.delete()
         }
     }
 
-    private fun downloadWithProgress(
+    suspend fun removeCustomRules(): Boolean = withContext(Dispatchers.IO) {
+        RuntimeAssetsManager.invalidateEngineCache()
+        val dir = RuntimeAssetsManager.getYaraRulesDir(context)
+        var removedAny = false
+        dir.listFiles().orEmpty().forEach { f ->
+            if (f.isFile && f.delete()) removedAny = true
+        }
+        removedAny
+    }
+
+    private fun extractCompatibleAndroidYar(zipBytes: ByteArray): String {
+        val parts = ArrayList<Pair<String, String>>()
+        ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                val lower = entry.name.lowercase()
+                if (!entry.isDirectory &&
+                    (lower.contains("/mobile_malware/") || lower.contains("/android/")) &&
+                    (lower.endsWith(".yar") || lower.endsWith(".yara"))
+                ) {
+                    val data = readZipEntryBounded(zis, MAX_RULE_FILE_BYTES)
+                    if (data.isNotEmpty()) {
+                        val content = String(data, Charsets.UTF_8).trim()
+                        // Skip rules referencing unsupported third-party modules
+                        if (!content.contains("import \"androguard\"") && !content.contains("androguard.")) {
+                            parts.add(entry.name to "// === SOURCE: ${entry.name.substringAfterLast('/')} ===\n$content\n")
+                        }
+                    }
+                }
+                entry = zis.nextEntry
+            }
+        }
+        parts.sortBy { it.first }
+        return parts.joinToString("\n") { it.second }
+    }
+
+    private fun readZipEntryBounded(zis: ZipInputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = zis.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) return ByteArray(0)
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private fun downloadArchive(
         urlStr: String,
-        tmpFile: File,
         componentName: String,
         onProgress: (DbUpdateProgress) -> Unit
-    ) {
+    ): ByteArray {
         var conn: HttpURLConnection? = null
         try {
-            conn = openConnection(urlStr)
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("Accept", "application/zip, */*")
+            }
             conn.connect()
             val code = conn.responseCode
-            if (code == 403 || code == 429) {
-                throw IOException("Definition mirror temporarily rejected the request (HTTP $code). Please retry later or import a local database file.")
-            }
             if (code != HttpURLConnection.HTTP_OK) {
-                throw IOException("Server returned HTTP $code.")
+                throw IOException("Rule feed returned HTTP $code.")
             }
 
             val totalBytes = conn.contentLengthLong.coerceAtLeast(0L)
             var downloaded = 0L
             var lastEmitMs = 0L
-
-            BufferedInputStream(conn.inputStream, BUFFER_SIZE).use { input ->
-                FileOutputStream(tmpFile).use { output ->
-                    val buffer = ByteArray(BUFFER_SIZE)
-                    var read: Int
-                    while (input.read(buffer).also { read = it } != -1) {
-                        output.write(buffer, 0, read)
-                        downloaded += read
-                        val now = System.currentTimeMillis()
-                        if (now - lastEmitMs > 120L || downloaded == totalBytes) {
-                            lastEmitMs = now
-                            val pct = if (totalBytes > 0L) ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100) else 0
-                            onProgress(DbUpdateProgress.Downloading(componentName, downloaded, totalBytes, pct))
-                        }
+            val out = ByteArrayOutputStream()
+            conn.inputStream.use { input ->
+                val buf = ByteArray(BUFFER_SIZE)
+                var read: Int
+                while (input.read(buf).also { read = it } != -1) {
+                    downloaded += read
+                    if (downloaded > MAX_ARCHIVE_BYTES) {
+                        throw IOException("Downloaded archive exceeded safety size limit.")
                     }
-                    output.fd.sync()
+                    out.write(buf, 0, read)
+                    val now = System.currentTimeMillis()
+                    if (now - lastEmitMs > 120L || (totalBytes > 0 && downloaded == totalBytes)) {
+                        lastEmitMs = now
+                        val pct = if (totalBytes > 0L) ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100) else 0
+                        onProgress(DbUpdateProgress.Downloading(componentName, downloaded, totalBytes, pct))
+                    }
                 }
             }
+            return out.toByteArray()
         } finally {
             conn?.disconnect()
-        }
-    }
-
-    private fun openConnection(urlStr: String): HttpURLConnection {
-        return (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", ENGINE_USER_AGENT)
-            setRequestProperty("Accept", "*/*")
         }
     }
 
     private fun installAtomically(tmpFile: File, destFile: File) {
         if (!tmpFile.renameTo(destFile)) {
             if (destFile.exists() && !destFile.delete()) {
-                throw IOException("Unable to replace existing database file.")
+                throw IOException("Unable to replace ${destFile.name}.")
             }
             if (!tmpFile.renameTo(destFile)) {
                 tmpFile.copyTo(destFile, overwrite = true)
@@ -339,9 +396,4 @@ class DatabaseUpdateManager(private val context: Context) {
                 if (cursor.moveToFirst()) cursor.getString(0) else null
             } ?: uri.lastPathSegment?.substringAfterLast('/')
     }
-
-    private fun sanitizeMirrorError(raw: String): String = raw
-        .replace(Regex("(?i)database\\.clamav\\.net"), "definition mirror")
-        .replace(Regex("(?i)clamav"), "signature service")
-        .trim()
 }

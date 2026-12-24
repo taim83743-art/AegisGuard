@@ -130,23 +130,30 @@ fun ActiveScanScreen(
                     status = HeroShieldStatus.SCANNING,
                     accentColor = if ((state as? ScanProgressState.Scanning)?.threatsFound ?: 0 > 0) sec.threat else MaterialTheme.colorScheme.secondary,
                     secondaryColor = MaterialTheme.colorScheme.primary,
-                    size = 224.dp
+                    scanProgress = smoothProgress,
+                    size = 248.dp
                 )
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(18.dp))
                 if (state is ScanProgressState.Scanning) {
+                    androidx.compose.animation.AnimatedContent(
+                        targetState = (smoothProgress * 100).toInt(),
+                        label = "scan_percent"
+                    ) { pct ->
+                        Text(
+                            text = "$pct%",
+                            style = MaterialTheme.typography.displayLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                    }
                     Text(
-                        text = "${(smoothProgress * 100).toInt()}%",
-                        style = MaterialTheme.typography.displayLarge,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                    Text(
-                        text = "Elapsed ${FormatUtils.formatDuration(elapsedMs)}",
+                        text = "Elapsed ${FormatUtils.formatDuration(elapsedMs)} · Live radar active",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 } else {
                     Text(
-                        text = "Preparing…",
+                        text = "Initializing…",
                         style = MaterialTheme.typography.headlineMedium,
                         color = MaterialTheme.colorScheme.onBackground
                     )
@@ -180,7 +187,7 @@ fun ActiveScanScreen(
 
                     Card(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(24.dp),
+                        shape = RoundedCornerShape(26.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
                     ) {
                         Column(modifier = Modifier.padding(16.dp)) {
@@ -200,13 +207,18 @@ fun ActiveScanScreen(
                                 )
                             }
                             Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = FormatUtils.shortPath(state.currentPath, 58),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            androidx.compose.animation.AnimatedContent(
+                                targetState = FormatUtils.shortPath(state.currentPath, 58),
+                                label = "current_path"
+                            ) { displayPath ->
+                                Text(
+                                    text = displayPath,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 } else {
@@ -218,10 +230,10 @@ fun ActiveScanScreen(
 
                 Button(
                     onClick = onStopScan,
-                    shapes = ButtonDefaults.shapes(),
+                    shapes = com.example.ui.components.expressiveButtonShapes(),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(62.dp)
+                        .height(64.dp)
                         .testTag("stop_scan_button"),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = sec.threat,

@@ -1,0 +1,15 @@
+AegisGuard Detection Engine Notice
+===================================
+
+AegisGuard uses the official VirusTotal YARA-X v1.25.0 engine as its sole
+malware pattern scanning engine, compiled natively for Android (arm64-v8a and
+x86_64) with Wasmtime's portable Pulley bytecode interpreter (16 KB ELF page
+alignment).
+
+Open-Source Engine:
+1. VirusTotal YARA-X (v1.25.0) - https://github.com/VirusTotal/yara-x (BSD-3-Clause)
+
+Rules Requirement:
+YARA-X ships with zero pre-installed detection signatures and detects nothing
+until you import or install a .yar / .yara rules file into internal storage
+at files/customrules/custom_rules.yar.

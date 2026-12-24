@@ -71,6 +71,16 @@
                 android:value="Real-time on-device monitoring and malware scanning for newly downloaded files and installed apps" />
         </service>
 
+        <!-- Lightweight offline Honeypot (Ransomware Canary) defense watcher service -->
+        <service
+            android:name=".engine.HoneypotWatcherService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Offline monitoring of ransomware decoy canary files in user storage" />
+        </service>
+
         <!-- Official Shizuku Provider -->
         <provider
             android:name="rikka.shizuku.ShizukuProvider"

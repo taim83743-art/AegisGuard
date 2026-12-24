@@ -26,6 +26,8 @@ data class ProtectionSettings(
     val detectPua: Boolean = true,
     val scanApksOnInstall: Boolean = true,
     val backgroundMonitorEnabled: Boolean = true,
+    val inFlightDownloadGuardEnabled: Boolean = true,
+    val honeypotEnabled: Boolean = true,
     val overlayAlertsEnabled: Boolean = true,
     val fastScanEnabled: Boolean = true,
     val useShizukuIfAvailable: Boolean = true,
@@ -45,6 +47,8 @@ class PreferencesManager(private val context: Context) {
         val DETECT_PUA = booleanPreferencesKey("detect_pua")
         val SCAN_ON_INSTALL = booleanPreferencesKey("scan_apks_on_install")
         val BACKGROUND_MONITOR = booleanPreferencesKey("background_monitor_enabled")
+        val IN_FLIGHT_GUARD = booleanPreferencesKey("in_flight_download_guard_enabled")
+        val HONEYPOT_ENABLED = booleanPreferencesKey("honeypot_enabled")
         val OVERLAY_ALERTS = booleanPreferencesKey("overlay_alerts_enabled")
         val FAST_SCAN = booleanPreferencesKey("fast_scan_enabled")
         val USE_SHIZUKU = booleanPreferencesKey("use_shizuku_if_available")
@@ -66,6 +70,8 @@ class PreferencesManager(private val context: Context) {
             detectPua = prefs[Keys.DETECT_PUA] ?: true,
             scanApksOnInstall = prefs[Keys.SCAN_ON_INSTALL] ?: true,
             backgroundMonitorEnabled = prefs[Keys.BACKGROUND_MONITOR] ?: true,
+            inFlightDownloadGuardEnabled = prefs[Keys.IN_FLIGHT_GUARD] ?: true,
+            honeypotEnabled = prefs[Keys.HONEYPOT_ENABLED] ?: true,
             overlayAlertsEnabled = prefs[Keys.OVERLAY_ALERTS] ?: true,
             fastScanEnabled = prefs[Keys.FAST_SCAN] ?: true,
             useShizukuIfAvailable = prefs[Keys.USE_SHIZUKU] ?: true,
@@ -100,6 +106,14 @@ class PreferencesManager(private val context: Context) {
 
     suspend fun setBackgroundMonitor(enabled: Boolean) {
         context.aegisDataStore.edit { it[Keys.BACKGROUND_MONITOR] = enabled }
+    }
+
+    suspend fun setInFlightDownloadGuard(enabled: Boolean) {
+        context.aegisDataStore.edit { it[Keys.IN_FLIGHT_GUARD] = enabled }
+    }
+
+    suspend fun setHoneypotEnabled(enabled: Boolean) {
+        context.aegisDataStore.edit { it[Keys.HONEYPOT_ENABLED] = enabled }
     }
 
     suspend fun setOverlayAlerts(enabled: Boolean) {

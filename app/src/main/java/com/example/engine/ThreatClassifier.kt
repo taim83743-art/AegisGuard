@@ -1,5 +1,8 @@
 package com.example.engine
 
+import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import java.io.File
 
 /**
@@ -18,20 +21,29 @@ object ThreatClassifier {
 
     private val PROTECTED_ROOTS = listOf(
         "/system",
+        "/system_ext",
+        "/system_dlkm",
         "/vendor",
+        "/vendor_dlkm",
         "/apex",
         "/product",
-        "/system_ext",
         "/proc",
         "/dev",
         "/sys",
         "/oem",
         "/odm",
+        "/odm_dlkm",
         "/sbin",
         "/init",
         "/boot",
         "/recovery",
-        "/data/system"
+        "/data/system",
+        "/my_product",
+        "/my_region",
+        "/my_stock",
+        "/my_heytap",
+        "/my_preload",
+        "/my_bigball"
     )
 
     fun parseEngineLine(rawLine: String): ParsedLine {
@@ -68,6 +80,58 @@ object ThreatClassifier {
         return PROTECTED_ROOTS.any { root ->
             normalized == root || normalized.startsWith("$root/")
         }
+    }
+
+    /**
+     * Pure decision helper for verifying whether a package is a genuine OS/system app.
+     * Note: PackageManager.getPackageArchiveInfo() never sets FLAG_SYSTEM / FLAG_UPDATED_SYSTEM_APP,
+     * so callers must pass real installed ApplicationInfo flags and platform signature status.
+     */
+    fun isTrustedSystemAppDecision(
+        packageName: String?,
+        filePath: String?,
+        knownSystemFlag: Boolean,
+        installedAppFlags: Int,
+        hasPlatformSignature: Boolean
+    ): Boolean {
+        if (knownSystemFlag) return true
+        if (packageName == "android") return true
+        if (!filePath.isNullOrBlank() && isSystemProtectedPath(filePath)) return true
+        val systemFlagMask = ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP
+        if ((installedAppFlags and systemFlagMask) != 0) return true
+        return hasPlatformSignature
+    }
+
+    /**
+     * Checks all reliable Android signals to avoid false alerts on pre-installed or updated
+     * system applications (including updated system apps stored under /data/app/~~...).
+     */
+    fun isTrustedSystemApp(
+        context: Context,
+        packageName: String?,
+        filePath: String?,
+        knownSystemFlag: Boolean = false
+    ): Boolean {
+        if (knownSystemFlag || packageName == "android") return true
+        if (!filePath.isNullOrBlank() && isSystemProtectedPath(filePath)) return true
+        if (packageName.isNullOrBlank()) return false
+
+        val pm = context.packageManager
+        val installedFlags = runCatching {
+            pm.getApplicationInfo(packageName, 0).flags
+        }.getOrDefault(0)
+
+        val platformSigned = runCatching {
+            pm.checkSignatures("android", packageName) == PackageManager.SIGNATURE_MATCH
+        }.getOrDefault(false)
+
+        return isTrustedSystemAppDecision(
+            packageName = packageName,
+            filePath = filePath,
+            knownSystemFlag = knownSystemFlag,
+            installedAppFlags = installedFlags,
+            hasPlatformSignature = platformSigned
+        )
     }
 
     fun classify(

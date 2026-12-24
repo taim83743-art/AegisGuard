@@ -67,6 +67,8 @@ import com.example.ui.AntivirusUiState
 import com.example.ui.components.FormatUtils
 import com.example.ui.components.HeroShieldStatus
 import com.example.ui.components.SecurityShieldHero
+import com.example.ui.components.expressiveButtonShapes
+import com.example.ui.components.expressiveCompactShapes
 import com.example.ui.theme.LocalSecurityColors
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
@@ -117,8 +119,8 @@ fun HomeScreen(
             heroStatus = HeroShieldStatus.WARNING
             accentColor = sec.warning
             secondaryColor = sec.scanning
-            statusHeadline = "Database Required"
-            statusSubtitle = "Download the latest verified malware definitions to activate scanning."
+            statusHeadline = "YARA-X Rules Required"
+            statusSubtitle = "Import a .yar or .yara file to /files/customrules/custom_rules.yar to enable scanning."
         }
         else -> {
             heroStatus = HeroShieldStatus.PROTECTED
@@ -128,7 +130,7 @@ fun HomeScreen(
             statusSubtitle = if (latestScan != null) {
                 "Last scan ${FormatUtils.formatCompactTimestamp(latestScan.completedAtMs)} · ${FormatUtils.formatCount(latestScan.filesScanned + latestScan.appsScanned)} checked"
             } else {
-                "${FormatUtils.formatCount(dbStatus.totalSignatures)} real signatures ready"
+                "${FormatUtils.formatCount(dbStatus.totalSignatures)} YARA-X rule(s) ready"
             }
         }
     }
@@ -246,6 +248,20 @@ fun HomeScreen(
                         textAlign = TextAlign.Center,
                         modifier = Modifier.widthIn(max = 360.dp)
                     )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        DefenseStrategyBadge(
+                            label = if (settings.honeypotEnabled) "Canary Shield ON" else "Canary OFF",
+                            active = settings.honeypotEnabled
+                        )
+                        DefenseStrategyBadge(
+                            label = if (settings.inFlightDownloadGuardEnabled) "In-Flight Guard ON" else "In-Flight OFF",
+                            active = settings.inFlightDownloadGuardEnabled
+                        )
+                    }
                 }
             }
 
@@ -282,7 +298,7 @@ fun HomeScreen(
                     if (activeThreatsCount > 0) {
                         Button(
                             onClick = onOpenThreats,
-                            shapes = ButtonDefaults.shapes(),
+                            shapes = expressiveButtonShapes(),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(64.dp)
@@ -302,13 +318,13 @@ fun HomeScreen(
                         }
                     }
 
-                    // BIG Expressive Material 3 Morphing Primary Scan Button
+                    // BIG Expressive Material 3 Morphing Primary Scan Button (pill -> rounded square on press)
                     Button(
                         onClick = onScanNow,
-                        shapes = ButtonDefaults.shapes(),
+                        shapes = expressiveButtonShapes(),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(70.dp)
+                            .height(72.dp)
                             .testTag("scan_now_button"),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.primary,
@@ -330,10 +346,10 @@ fun HomeScreen(
                     ) {
                         OutlinedButton(
                             onClick = onForceFullRescan,
-                            shapes = ButtonDefaults.shapes(),
+                            shapes = expressiveCompactShapes(),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(50.dp)
+                                .height(52.dp)
                         ) {
                             Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
@@ -341,14 +357,14 @@ fun HomeScreen(
                         }
                         OutlinedButton(
                             onClick = onOpenDatabase,
-                            shapes = ButtonDefaults.shapes(),
+                            shapes = expressiveCompactShapes(),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(50.dp)
+                                .height(52.dp)
                         ) {
                             Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Update DB", maxLines = 1)
+                            Text("Rules", maxLines = 1)
                         }
                     }
                 }
@@ -359,11 +375,11 @@ fun HomeScreen(
                 item {
                     ExpressiveActionCard(
                         icon = Icons.Rounded.CloudDownload,
-                        title = "Download Signature Database",
-                        description = "Get verified real-world malware definitions to enable scanning.",
+                        title = "YARA-X Rules File Required",
+                        description = "Import or download a .yar / .yara rules file into /files/customrules/custom_rules.yar before scanning.",
                         containerColor = sec.warningContainer,
                         accent = sec.warning,
-                        buttonLabel = "Update Now",
+                        buttonLabel = "Import YARA Rules (.yar)",
                         testTag = "home_download_db_card",
                         onClick = onOpenDatabase
                     )
@@ -600,11 +616,39 @@ private fun ExpressiveActionCard(
             Spacer(modifier = Modifier.height(12.dp))
             Button(
                 onClick = onClick,
-                shapes = ButtonDefaults.shapes(),
-                modifier = Modifier.height(48.dp)
+                shapes = expressiveButtonShapes(),
+                modifier = Modifier.height(50.dp)
             ) {
                 Text(buttonLabel)
             }
+        }
+    }
+}
+
+@Composable
+private fun DefenseStrategyBadge(label: String, active: Boolean) {
+    val sec = LocalSecurityColors.current
+    Surface(
+        color = if (active) sec.safeContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
+        shape = RoundedCornerShape(999.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(if (active) sec.safe else MaterialTheme.colorScheme.onSurfaceVariant)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1
+            )
         }
     }
 }

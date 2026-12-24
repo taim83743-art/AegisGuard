@@ -14,6 +14,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
@@ -31,24 +32,11 @@ data class PrivilegedRemovalStatus(
 )
 
 /**
- * Manages Shizuku & Root privileged remediation for malicious apps that abuse Device Admin
- * or install themselves as system/privileged apps, while strictly protecting critical OS packages.
+ * Manages safe, allow-listed Shizuku & Root remediation for malicious apps that abuse Device Admin
+ * or appear as system-installed apps. Never remounts /system, never runs recursive rm -rf,
+ * and strictly protects critical Android OS packages.
  */
 object PrivilegedRemovalManager {
-
-    private val CRITICAL_SYSTEM_PACKAGES = setOf(
-        "android",
-        "com.android.systemui",
-        "com.android.settings",
-        "com.android.phone",
-        "com.android.providers.settings",
-        "com.android.shell",
-        "com.android.packageinstaller",
-        "com.google.android.packageinstaller",
-        "com.android.permissioncontroller",
-        "com.google.android.permissioncontroller",
-        "moe.shizuku.privileged.api"
-    )
 
     data class ShellResult(val exitCode: Int, val output: String)
 
@@ -69,7 +57,9 @@ object PrivilegedRemovalManager {
 
     fun isCriticalSystemPackage(context: Context, packageName: String): Boolean {
         val pkg = packageName.trim()
-        return pkg == context.packageName || pkg in CRITICAL_SYSTEM_PACKAGES
+        return pkg == context.packageName ||
+            pkg in PrivilegedShellService.CRITICAL_PACKAGES ||
+            !PrivilegedShellService.PACKAGE_REGEX.matches(pkg)
     }
 
     fun getActiveAdminComponents(context: Context, packageName: String): List<String> {
@@ -96,12 +86,13 @@ object PrivilegedRemovalManager {
         preferRoot: Boolean,
         preferShizuku: Boolean
     ): PrivilegedRemovalStatus = withContext(Dispatchers.IO) {
-        if (isCriticalSystemPackage(context, packageName)) {
+        val safePkg = packageName.trim()
+        if (isCriticalSystemPackage(context, safePkg)) {
             return@withContext PrivilegedRemovalStatus(
                 channel = PrivilegeChannel.STANDARD,
                 success = false,
                 deviceAdminRemoved = false,
-                message = "Refused: $packageName is a critical Android OS component."
+                message = "Refused: $safePkg is invalid or a critical Android OS component."
             )
         }
 
@@ -118,17 +109,18 @@ object PrivilegedRemovalManager {
         }
 
         val channel = if (useRoot) PrivilegeChannel.ROOT else PrivilegeChannel.SHIZUKU
-        val exec: suspend (String) -> ShellResult = { cmd ->
-            if (useRoot) runRootCommand(cmd) else runShizukuCommand(context, cmd)
-        }
-
         val logs = mutableListOf<String>()
         var adminRemoved = false
 
-        // 1. Disable any active Device Admin held by the malicious app
-        val admins = getActiveAdminComponents(context, packageName)
+        // 1. Deactivate any active Device Admin held by the malicious app
+        val admins = getActiveAdminComponents(context, safePkg)
         for (component in admins) {
-            val res = exec("dpm remove-active-admin ${shellQuote(component)}")
+            if (!PrivilegedShellService.COMPONENT_REGEX.matches(component)) continue
+            val res = if (useRoot) {
+                runRootArgs(listOf("dpm", "remove-active-admin", component))
+            } else {
+                callShizuku(context) { it.removeActiveAdmin(component) }
+            }
             if (res.exitCode == 0) {
                 adminRemoved = true
                 logs.add("Deactivated Device Admin ($component).")
@@ -137,24 +129,32 @@ object PrivilegedRemovalManager {
             }
         }
 
-        val systemApp = isSystemApp(context, packageName)
-        val safePkg = shellQuote(packageName)
+        val systemApp = isSystemApp(context, safePkg)
 
-        // 2. Force-stop malicious app first
-        exec("am force-stop $safePkg")
+        // 2. Immediately freeze the malicious app (force-stop + pm suspend for user 0)
+        if (useRoot) {
+            runRootArgs(listOf("am", "force-stop", safePkg))
+            val suspendRes = runRootArgs(listOf("pm", "suspend", "--user", "0", safePkg))
+            if (suspendRes.exitCode == 0) logs.add("Froze app process and suspended execution.")
+        } else {
+            callShizuku(context) { it.forceStopPackage(safePkg) }
+            val suspendRes = callShizuku(context) { it.suspendPackageForUser(safePkg) }
+            if (suspendRes.exitCode == 0) logs.add("Froze app process and suspended execution.")
+        }
 
-        // 3. Uninstall for active user (works for both normal apps and system-installed malware!)
-        val uninstallRes = exec("pm uninstall --user 0 $safePkg")
+        // 3. Uninstall for active user using official Android PackageManager command
+        val uninstallRes = if (useRoot) {
+            runRootArgs(listOf("pm", "uninstall", "--user", "0", safePkg))
+        } else {
+            callShizuku(context) { it.uninstallPackageForUser(safePkg) }
+        }
+
         if (uninstallRes.exitCode == 0 && uninstallRes.output.contains("Success", ignoreCase = true)) {
-            val msg = if (systemApp && channel == PrivilegeChannel.ROOT) {
-                val extra = tryEraseSystemApkRoot(context, packageName, exec)
-                logs.add("Removed system app for current user. $extra")
-                logs.joinToString(" ")
-            } else if (systemApp) {
-                logs.add("Removed system-installed app for your user profile via Shizuku (read-only system partition requires root to physically erase).")
+            val msg = if (systemApp) {
+                logs.add("Removed system-installed app for your user profile via ${channel.label}. It can no longer run or launch.")
                 logs.joinToString(" ")
             } else {
-                logs.add("Uninstalled $packageName via ${channel.label}.")
+                logs.add("Uninstalled $safePkg via ${channel.label}.")
                 logs.joinToString(" ")
             }
             return@withContext PrivilegedRemovalStatus(
@@ -165,9 +165,13 @@ object PrivilegedRemovalManager {
             )
         }
 
-        // 4. Fallback for immutable system apps: disable completely for user 0
+        // 4. Safe fallback for immutable system apps: disable completely for user 0
         if (systemApp) {
-            val disableRes = exec("pm disable-user --user 0 $safePkg")
+            val disableRes = if (useRoot) {
+                runRootArgs(listOf("pm", "disable-user", "--user", "0", safePkg))
+            } else {
+                callShizuku(context) { it.disablePackageForUser(safePkg) }
+            }
             if (disableRes.exitCode == 0) {
                 logs.add("Disabled system app for your user profile via ${channel.label}. It can no longer run.")
                 return@withContext PrivilegedRemovalStatus(
@@ -188,40 +192,14 @@ object PrivilegedRemovalManager {
         )
     }
 
-    private suspend fun tryEraseSystemApkRoot(
-        context: Context,
-        packageName: String,
-        exec: suspend (String) -> ShellResult
-    ): String {
-        val sourceDir = runCatching {
-            context.packageManager.getApplicationInfo(packageName, PackageManager.MATCH_UNINSTALLED_PACKAGES).sourceDir
-        }.getOrNull() ?: return ""
-        if (!sourceDir.endsWith(".apk")) return ""
-        val parentDir = sourceDir.substringBeforeLast('/')
-        val isRemovablePartition = parentDir.startsWith("/system/app/") ||
-            parentDir.startsWith("/system/priv-app/") ||
-            parentDir.startsWith("/data/app/")
-        if (!isRemovablePartition) {
-            return "Partition is protected by Android verified boot."
-        }
-        if (parentDir.startsWith("/system/")) {
-            exec("mount -o rw,remount /system 2>/dev/null || mount -o rw,remount / 2>/dev/null")
-        }
-        val rmRes = exec("rm -rf ${shellQuote(parentDir)}")
-        return if (rmRes.exitCode == 0) {
-            "APK directory erased from partition."
-        } else {
-            "System partition is read-only (dm-verity); app remains disabled/uninstalled for user 0."
-        }
-    }
-
     suspend fun deleteFilePrivileged(
         context: Context,
         path: String,
         preferRoot: Boolean,
         preferShizuku: Boolean
     ): RemediationOutcome = withContext(Dispatchers.IO) {
-        if (ThreatClassifier.isSystemProtectedPath(path)) {
+        val canonical = runCatching { File(path).canonicalPath }.getOrNull() ?: path
+        if (ThreatClassifier.isSystemProtectedPath(canonical)) {
             return@withContext RemediationOutcome(
                 targetPath = path,
                 packageName = null,
@@ -242,8 +220,11 @@ object PrivilegedRemovalManager {
             )
         }
         val channel = if (useRoot) PrivilegeChannel.ROOT else PrivilegeChannel.SHIZUKU
-        val res = if (useRoot) runRootCommand("rm -f ${shellQuote(path)}")
-        else runShizukuCommand(context, "rm -f ${shellQuote(path)}")
+        val res = if (useRoot) {
+            runRootArgs(listOf("rm", "-f", "--", canonical))
+        } else {
+            callShizuku(context) { it.deleteFileAtPath(canonical) }
+        }
 
         if (res.exitCode == 0) {
             RemediationOutcome(
@@ -264,10 +245,14 @@ object PrivilegedRemovalManager {
         }
     }
 
-    private fun runRootCommand(command: String): ShellResult {
+    private fun runRootArgs(args: List<String>): ShellResult {
         val su = RuntimeAssetsManager.findSuBinary() ?: return ShellResult(127, "Root binary not found")
+        // Build safe single-quoted invocation strictly from validated fixed args
+        val quoted = args.joinToString(" ") { arg ->
+            "'" + arg.replace("'", "'\"'\"'") + "'"
+        }
         return runCatching {
-            val process = ProcessBuilder(su, "-c", command)
+            val process = ProcessBuilder(su, "-c", quoted)
                 .redirectErrorStream(true)
                 .start()
             val out = StringBuilder()
@@ -286,7 +271,10 @@ object PrivilegedRemovalManager {
         }.getOrElse { ShellResult(1, it.message ?: "Root execution error") }
     }
 
-    private suspend fun runShizukuCommand(context: Context, command: String): ShellResult {
+    private suspend fun callShizuku(
+        context: Context,
+        action: (IPrivilegedShellService) -> String?
+    ): ShellResult {
         if (!isShizukuGranted()) return ShellResult(1, "Shizuku permission not granted")
 
         val args = Shizuku.UserServiceArgs(
@@ -316,7 +304,7 @@ object PrivilegedRemovalManager {
             Shizuku.bindUserService(args, connection)
             val service = withTimeoutOrNull(8_000L) { deferred.await() }
                 ?: return ShellResult(1, "Timed out connecting to Shizuku service")
-            val raw = service.execCommand(command).orEmpty()
+            val raw = action(service).orEmpty()
             val firstLine = raw.substringBefore('\n')
             val body = if (raw.contains('\n')) raw.substringAfter('\n') else ""
             val code = firstLine.removePrefix("EXIT:").trim().toIntOrNull() ?: 1
@@ -327,7 +315,4 @@ object PrivilegedRemovalManager {
             runCatching { Shizuku.unbindUserService(args, connection, true) }
         }
     }
-
-    private fun shellQuote(value: String): String =
-        "'" + value.replace("'", "'\"'\"'") + "'"
 }

@@ -75,6 +75,17 @@ data class CleanFileCacheEntity(
     val verifiedAtMs: Long
 )
 
+@Entity(tableName = "honeypot_incidents")
+data class HoneypotIncidentEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val timestampMs: Long,
+    val canaryPath: String,
+    val eventType: String,
+    val detail: String,
+    val repaired: Boolean,
+    val scanTriggered: Boolean
+)
+
 @Dao
 interface AntivirusDao {
     @Query("SELECT * FROM scan_history ORDER BY completedAtMs DESC LIMIT 100")
@@ -91,6 +102,12 @@ interface AntivirusDao {
 
     @Query("SELECT * FROM threats WHERE actionTaken IN ('ACTIVE', 'UNINSTALL_REQUESTED', 'SYSTEM_PROTECTED') ORDER BY severityRank DESC, detectedAtMs DESC")
     fun observeActiveThreats(): Flow<List<ThreatEntity>>
+
+    @Query("SELECT * FROM threats WHERE actionTaken IN ('ACTIVE', 'UNINSTALL_REQUESTED', 'SYSTEM_PROTECTED')")
+    suspend fun getAllActiveThreats(): List<ThreatEntity>
+
+    @Query("DELETE FROM threats WHERE id = :id")
+    suspend fun deleteThreatById(id: Long)
 
     @Query("SELECT * FROM threats WHERE actionTaken = 'IGNORED' ORDER BY detectedAtMs DESC")
     fun observeIgnoredThreats(): Flow<List<ThreatEntity>>
@@ -134,6 +151,16 @@ interface AntivirusDao {
 
     @Query("SELECT COUNT(*) FROM clean_file_cache")
     fun observeCleanCacheCount(): Flow<Int>
+
+    // Honeypot (Ransomware Canary) incident log
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertHoneypotIncident(incident: HoneypotIncidentEntity): Long
+
+    @Query("SELECT * FROM honeypot_incidents ORDER BY timestampMs DESC LIMIT 50")
+    fun observeHoneypotIncidents(): Flow<List<HoneypotIncidentEntity>>
+
+    @Query("DELETE FROM honeypot_incidents")
+    suspend fun clearHoneypotIncidents()
 }
 
 @Database(
@@ -141,9 +168,10 @@ interface AntivirusDao {
         ScanHistoryEntity::class,
         ThreatEntity::class,
         QuarantineEntity::class,
-        CleanFileCacheEntity::class
+        CleanFileCacheEntity::class,
+        HoneypotIncidentEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class EngineDatabase : RoomDatabase() {

@@ -27,7 +27,6 @@ import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -50,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.ProtectionSettings
 import com.example.engine.DatabaseComponentInfo
 import com.example.engine.DbUpdateProgress
+import com.example.engine.YaraXNativeBridge
 import com.example.ui.AntivirusUiState
 import com.example.ui.components.FormatUtils
 import com.example.ui.theme.LocalSecurityColors
@@ -61,6 +61,7 @@ fun DatabaseScreen(
     settings: ProtectionSettings,
     onUpdateNow: () -> Unit,
     onImportLocalDb: () -> Unit,
+    onRemoveCustomRules: () -> Unit = {},
     onToggleAutoUpdate: (Boolean) -> Unit,
     onToggleWifiOnly: (Boolean) -> Unit,
     onRunVerificationTest: () -> Unit,
@@ -85,14 +86,14 @@ fun DatabaseScreen(
         ) {
             item {
                 Text(
-                    text = "Database",
+                    text = "YARA-X Rules",
                     style = MaterialTheme.typography.headlineLarge,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onBackground
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Genuine malware definition packages verified by checksum before installation.",
+                    text = "${YaraXNativeBridge.getRuntimeLabel()} · Sole scanning engine. Stores validated .yar / .yara files in /files/customrules/.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -116,7 +117,7 @@ fun DatabaseScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = if (dbStatus.isReady) Icons.Rounded.VerifiedUser else Icons.Rounded.CloudDownload,
+                                    imageVector = if (dbStatus.isReady) Icons.Rounded.VerifiedUser else Icons.Rounded.UploadFile,
                                     contentDescription = null,
                                     tint = if (dbStatus.isReady) sec.safe else sec.warning,
                                     modifier = Modifier.size(26.dp)
@@ -124,16 +125,17 @@ fun DatabaseScreen(
                             }
                             Spacer(modifier = Modifier.width(14.dp))
                             Column(modifier = Modifier.weight(1f)) {
+                                val loadedNames = dbStatus.components.filter { it.installed }.joinToString(", ") { it.fileName }
                                 Text(
-                                    text = if (dbStatus.isReady) "Definitions Ready" else "Database Missing",
+                                    text = if (dbStatus.isReady) "YARA-X Rules Active" else "Rules File Required",
                                     style = MaterialTheme.typography.titleLarge,
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
                                     text = if (dbStatus.isReady) {
-                                        "${FormatUtils.formatCount(dbStatus.totalSignatures)} signatures · ${FormatUtils.formatBytes(dbStatus.totalSizeBytes)}"
+                                        "${loadedNames.ifBlank { "custom_rules.yar" }} · ${FormatUtils.formatCount(dbStatus.totalSignatures)} rule(s) · ${FormatUtils.formatBytes(dbStatus.totalSizeBytes)}"
                                     } else {
-                                        "Tap Update Database to download official definitions."
+                                        "YARA-X requires a .yar or .yara rules file in /files/customrules/ before scanning."
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -144,11 +146,11 @@ fun DatabaseScreen(
                         Spacer(modifier = Modifier.height(14.dp))
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Column {
-                                Text("LAST UPDATE", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text(FormatUtils.formatTimestamp(settings.lastSuccessfulUpdateAtMs), style = MaterialTheme.typography.bodySmall)
+                                Text("LAST UPDATED", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(FormatUtils.formatTimestamp(dbStatus.lastModifiedAt.takeIf { it > 0L } ?: settings.lastSuccessfulUpdateAtMs), style = MaterialTheme.typography.bodySmall)
                             }
                             Column(horizontalAlignment = Alignment.End) {
-                                Text("VERSION", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("COMPILED RULES", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Text(dbStatus.versionSummary, style = MaterialTheme.typography.bodySmall)
                             }
                         }
@@ -174,7 +176,7 @@ fun DatabaseScreen(
                                     LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
                                 }
                                 is DbUpdateProgress.Verifying -> {
-                                    Text("Verifying checksum for ${prog.componentName}…", style = MaterialTheme.typography.labelSmall)
+                                    Text("Compiling with VirusTotal YARA-X…", style = MaterialTheme.typography.labelSmall)
                                     Spacer(modifier = Modifier.height(8.dp))
                                     LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth(), color = sec.safe)
                                 }
@@ -184,36 +186,57 @@ fun DatabaseScreen(
 
                         Spacer(modifier = Modifier.height(18.dp))
                         Button(
-                            onClick = onUpdateNow,
+                            onClick = onImportLocalDb,
                             enabled = !uiState.isUpdatingDb,
-                            shapes = ButtonDefaults.shapes(),
+                            shapes = com.example.ui.components.expressiveButtonShapes(),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(62.dp)
-                                .testTag("update_database_button")
+                                .testTag("import_database_button")
                         ) {
-                            Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(22.dp))
+                            Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(22.dp))
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = if (uiState.isUpdatingDb) "Updating…" else "Update Database Now",
+                                text = when {
+                                    uiState.isUpdatingDb -> "Validating…"
+                                    dbStatus.isReady -> "Replace / Import New Rules"
+                                    else -> "Import YARA Rules (.yar)"
+                                },
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
                         }
 
                         Spacer(modifier = Modifier.height(10.dp))
-                        OutlinedButton(
-                            onClick = onImportLocalDb,
-                            enabled = !uiState.isUpdatingDb,
-                            shapes = ButtonDefaults.shapes(),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(52.dp)
-                                .testTag("import_database_button")
-                        ) {
-                            Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Import Local Database File")
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedButton(
+                                onClick = onUpdateNow,
+                                enabled = !uiState.isUpdatingDb,
+                                shapes = com.example.ui.components.expressiveButtonShapes(),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(52.dp)
+                                    .testTag("update_database_button")
+                            ) {
+                                Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Download Rules", maxLines = 1)
+                            }
+                            if (dbStatus.isReady) {
+                                OutlinedButton(
+                                    onClick = onRemoveCustomRules,
+                                    enabled = !uiState.isUpdatingDb,
+                                    shapes = com.example.ui.components.expressiveCompactShapes(),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(52.dp)
+                                        .testTag("remove_rules_button")
+                                ) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Clear Custom Rules", maxLines = 1)
+                                }
+                            }
                         }
                     }
                 }
@@ -243,7 +266,7 @@ fun DatabaseScreen(
             }
 
             item {
-                Text("Installed Modules", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text("Rules Storage", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             }
             items(dbStatus.components, key = { it.id }) { component ->
                 DatabaseComponentCard(component)
@@ -256,17 +279,17 @@ fun DatabaseScreen(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
                 ) {
                     Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("Update Preferences", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text("Rule Update Preferences", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                         TogglePreferenceRow(
-                            title = "Automatic Update Checks",
-                            subtitle = "Check twice daily for newer verified signatures",
+                            title = "Automatic Rule Checks",
+                            subtitle = "Check twice daily when custom_rules.yar was downloaded",
                             checked = settings.autoUpdateEnabled,
                             onCheckedChange = onToggleAutoUpdate,
                             testTag = "toggle_auto_update"
                         )
                         TogglePreferenceRow(
                             title = "Wi-Fi Only Downloads",
-                            subtitle = "Save mobile data on full signature downloads",
+                            subtitle = "Save mobile data on rule feed downloads",
                             checked = settings.wifiOnlyUpdate,
                             onCheckedChange = onToggleWifiOnly,
                             testTag = "toggle_wifi_only"
@@ -285,34 +308,34 @@ fun DatabaseScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Rounded.Science, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(22.dp))
                             Spacer(modifier = Modifier.width(10.dp))
-                            Text("Detection Verification Test", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            Text("YARA-X Engine Health Check", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                         }
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "Creates the harmless standard EICAR test sample and scans it with the live engine to confirm real detection works.",
+                            text = "Scans a harmless status file with VirusTotal YARA-X and /files/customrules/ to confirm the native engine compiles and runs cleanly.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(modifier = Modifier.height(12.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Button(
-                                shapes = ButtonDefaults.shapes(),
+                                shapes = com.example.ui.components.expressiveButtonShapes(),
                                 onClick = onRunVerificationTest,
                                 enabled = dbStatus.isReady,
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(52.dp)
-                                    .testTag("run_eicar_test_button")
+                                    .testTag("run_engine_health_check_button")
                             ) {
-                                Text("Run Test", maxLines = 1)
+                                Text("Run Health Check", maxLines = 1)
                             }
                             if (uiState.eicarSampleActive) {
                                 OutlinedButton(
-                                    shapes = ButtonDefaults.shapes(),
+                                    shapes = com.example.ui.components.expressiveCompactShapes(),
                                     onClick = onRemoveVerificationSample,
                                     modifier = Modifier.height(52.dp)
                                 ) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove test file", modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Clean check file", modifier = Modifier.size(18.dp))
                                 }
                             }
                         }
@@ -354,12 +377,12 @@ private fun DatabaseComponentCard(component: DatabaseComponentInfo) {
                 Text(component.displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 if (component.installed) {
                     Text(
-                        text = "v${component.version} · ${FormatUtils.formatCount(component.signatureCount ?: 0L)} rules · ${FormatUtils.formatBytes(component.sizeBytes)}",
+                        text = "${FormatUtils.formatCount(component.signatureCount ?: 0L)} rules · ${FormatUtils.formatBytes(component.sizeBytes)} · ${component.buildDate ?: "Loaded"} · /files/customrules/${component.fileName}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 } else {
-                    Text("Not installed", style = MaterialTheme.typography.bodySmall, color = sec.warning)
+                    Text("Not imported yet (/files/customrules/custom_rules.yar)", style = MaterialTheme.typography.bodySmall, color = sec.warning)
                 }
             }
             if (!component.md5Prefix.isNullOrBlank()) {

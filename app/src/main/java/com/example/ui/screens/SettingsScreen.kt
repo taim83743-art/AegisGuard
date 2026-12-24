@@ -25,6 +25,7 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -55,9 +57,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
+import com.example.data.HoneypotIncidentEntity
 import com.example.data.ProtectionSettings
 import com.example.data.ThemeMode
 import com.example.ui.AntivirusUiState
+import com.example.ui.components.FormatUtils
+import com.example.ui.components.expressiveButtonShapes
+import com.example.ui.components.expressiveCompactShapes
 import com.example.ui.theme.LocalSecurityColors
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
@@ -66,8 +72,13 @@ fun SettingsScreen(
     uiState: AntivirusUiState,
     settings: ProtectionSettings,
     cachedCleanCount: Int,
+    honeypotIncidents: List<HoneypotIncidentEntity>,
     hasNotificationPermission: Boolean,
     onToggleBackgroundMonitor: (Boolean) -> Unit,
+    onToggleInFlightGuard: (Boolean) -> Unit,
+    onToggleHoneypot: (Boolean) -> Unit,
+    onVerifyRepairHoneypots: () -> Unit,
+    onClearHoneypotIncidents: () -> Unit,
     onToggleOverlayAlerts: (Boolean) -> Unit,
     onToggleScanOnInstall: (Boolean) -> Unit,
     onToggleScanArchives: (Boolean) -> Unit,
@@ -85,6 +96,8 @@ fun SettingsScreen(
     onRequestNotifications: () -> Unit,
     onPreviewCleanPopup: () -> Unit,
     onPreviewMalwareOverlay: () -> Unit,
+    onImportLocalRules: () -> Unit = {},
+    onClearCustomRules: () -> Unit = {},
     onOpenLicenses: () -> Unit,
     onCloseLicenses: () -> Unit,
     modifier: Modifier = Modifier
@@ -132,6 +145,13 @@ fun SettingsScreen(
                             testTag = "toggle_bg_monitor"
                         )
                         TogglePreferenceRow(
+                            title = "In-Flight Download Blocker",
+                            subtitle = "Scans active browser partial downloads (.crdownload/.part/.tmp) in shared storage and deletes unsafe files before completion",
+                            checked = settings.inFlightDownloadGuardEnabled,
+                            onCheckedChange = onToggleInFlightGuard,
+                            testTag = "toggle_inflight_guard"
+                        )
+                        TogglePreferenceRow(
                             title = "Auto-Scan New Apps & APKs",
                             subtitle = "Scans every newly installed or updated app immediately",
                             checked = settings.scanApksOnInstall,
@@ -147,18 +167,134 @@ fun SettingsScreen(
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             OutlinedButton(
-                                shapes = ButtonDefaults.shapes(),
+                                shapes = expressiveCompactShapes(),
                                 onClick = onPreviewCleanPopup,
                                 modifier = Modifier.weight(1f).height(48.dp)
                             ) {
                                 Text("Test Clean Pop-Up", maxLines = 1)
                             }
                             OutlinedButton(
-                                shapes = ButtonDefaults.shapes(),
+                                shapes = expressiveCompactShapes(),
                                 onClick = onPreviewMalwareOverlay,
                                 modifier = Modifier.weight(1f).height(48.dp)
                             ) {
                                 Text("Test Threat Alert", maxLines = 1)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Honeypot (Ransomware Canary) Defense Module
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(28.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
+                ) {
+                    Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("Ransomware Canary Vaults (Offline)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = "Places harmless magic-byte decoy files in 4 strategic folders (top & bottom of storage) to trap encrypting malware offline. Routine scans automatically exclude decoy folders.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        TogglePreferenceRow(
+                            title = "Enable Canary Defense",
+                            subtitle = if (diag?.hasAllFilesAccess == true) "Watching shared external storage vaults" else "Using app-specific fallback until All Files Access is granted",
+                            checked = settings.honeypotEnabled,
+                            onCheckedChange = onToggleHoneypot,
+                            testTag = "toggle_honeypot"
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(
+                                shapes = expressiveButtonShapes(),
+                                onClick = onVerifyRepairHoneypots,
+                                modifier = Modifier.weight(1f).height(50.dp).testTag("verify_honeypots_button")
+                            ) {
+                                Text("Verify & Repair Vaults", maxLines = 1)
+                            }
+                            if (honeypotIncidents.isNotEmpty()) {
+                                OutlinedButton(
+                                    shapes = expressiveCompactShapes(),
+                                    onClick = onClearHoneypotIncidents,
+                                    modifier = Modifier.height(50.dp)
+                                ) {
+                                    Text("Clear (${honeypotIncidents.size})", maxLines = 1)
+                                }
+                            }
+                        }
+                        if (honeypotIncidents.isEmpty()) {
+                            Text(
+                                text = "No canary tampering incidents logged.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = sec.safe
+                            )
+                        } else {
+                            honeypotIncidents.take(3).forEach { inc ->
+                                Text(
+                                    text = "${inc.eventType} · ${FormatUtils.formatCompactTimestamp(inc.timestampMs)} — ${FormatUtils.shortPath(inc.canaryPath, 42)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = sec.threat
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // YARA-X Custom Rules Status & Management (/files/customrules/)
+            item {
+                val dbStatus = uiState.dbStatus
+                val loadedNames = dbStatus.components.filter { it.installed }.joinToString(", ") { it.fileName }
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(28.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
+                ) {
+                    Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.UploadFile, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("YARA-X Custom Rules", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        }
+                        DiagnosticLine(
+                            label = "Loaded File(s)",
+                            value = if (dbStatus.isReady) loadedNames.ifBlank { "custom_rules.yar" } else "None (/files/customrules/)"
+                        )
+                        DiagnosticLine(
+                            label = "Compiled Rule Count",
+                            value = FormatUtils.formatCount(dbStatus.totalSignatures)
+                        )
+                        DiagnosticLine(
+                            label = "File Size",
+                            value = if (dbStatus.isReady) FormatUtils.formatBytes(dbStatus.totalSizeBytes) else "0 B"
+                        )
+                        DiagnosticLine(
+                            label = "Last Updated",
+                            value = if (dbStatus.lastModifiedAt > 0L) FormatUtils.formatTimestamp(dbStatus.lastModifiedAt) else "Not imported"
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(
+                                shapes = expressiveButtonShapes(),
+                                onClick = onImportLocalRules,
+                                enabled = !uiState.isUpdatingDb,
+                                modifier = Modifier.weight(1f).height(50.dp).testTag("settings_import_rules_button")
+                            ) {
+                                Text(
+                                    text = if (dbStatus.isReady) "Replace / Import New Rules" else "Import YARA Rules (.yar)",
+                                    maxLines = 1
+                                )
+                            }
+                            if (dbStatus.isReady) {
+                                OutlinedButton(
+                                    shapes = expressiveCompactShapes(),
+                                    onClick = onClearCustomRules,
+                                    enabled = !uiState.isUpdatingDb,
+                                    modifier = Modifier.height(50.dp).testTag("settings_clear_rules_button")
+                                ) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Clear Custom Rules", modifier = Modifier.size(18.dp))
+                                }
                             }
                         }
                     }
@@ -247,7 +383,7 @@ fun SettingsScreen(
                         )
                         if (diag?.shizukuRunning == true && !diag.shizukuGranted) {
                             Button(
-                                shapes = ButtonDefaults.shapes(),
+                                shapes = expressiveButtonShapes(),
                                 onClick = onRequestShizukuPermission,
                                 modifier = Modifier.fillMaxWidth().height(50.dp).testTag("grant_shizuku_button")
                             ) {
@@ -366,7 +502,7 @@ fun SettingsScreen(
                                 Text("Device Diagnostics", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                             }
                             DiagnosticLine("CPU Architecture", diag.supportedAbis)
-                            DiagnosticLine("Native Engine", if (diag.scannerBinaryPresent && diag.isAbiSupported) "Installed (ARM64)" else "Incompatible")
+                            DiagnosticLine("Scan Engine", com.example.engine.YaraXNativeBridge.getRuntimeLabel())
                             DiagnosticLine("Battery Exemption", if (diag.ignoringBatteryOptimizations) "Unrestricted" else "Restricted")
                             DiagnosticLine("Overlay Permission", if (diag.canDrawOverlays) "Granted" else "Off")
                             DiagnosticLine("Shizuku", when { diag.shizukuGranted -> "Granted"; diag.shizukuRunning -> "Running"; else -> "Not Running" })

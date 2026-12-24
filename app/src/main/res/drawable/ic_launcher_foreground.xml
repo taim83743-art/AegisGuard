@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/ic_launcher_art_1798068363570"
+        android:drawable="@drawable/aegis_expressive_icon_1798115249975"
         android:gravity="center" />
 </layer-list>

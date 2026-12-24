@@ -44,7 +44,7 @@ jobs:
         with:
           gradle-home-cache-cleanup: true
 
-      - name: Ensure Android SDK 37.0 and licenses are ready
+      - name: Ensure Android SDK 37 and licenses are ready
         shell: bash
         run: |
           set -euo pipefail
@@ -55,18 +55,18 @@ jobs:
           if [ -x "$SDKMANAGER" ]; then
             yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
             PACKAGES=()
-            [ -d "$SDK_ROOT/platforms/android-37.0" ] || PACKAGES+=("platforms;android-37.0")
+            [ -d "$SDK_ROOT/platforms/android-37.0" ] || [ -d "$SDK_ROOT/platforms/android-37" ] || PACKAGES+=("platforms;android-37.0")
             [ -d "$SDK_ROOT/build-tools/37.0.0" ] || PACKAGES+=("build-tools;37.0.0")
             if [ "${#PACKAGES[@]}" -gt 0 ]; then
-              echo "Installing missing Android SDK packages: ${PACKAGES[*]}"
-              "$SDKMANAGER" "${PACKAGES[@]}" "platform-tools"
+              echo "Installing Android SDK packages: ${PACKAGES[*]}"
+              "$SDKMANAGER" "${PACKAGES[@]}" "platform-tools" || "$SDKMANAGER" "platforms;android-37" "build-tools;37.0.0" "platform-tools" || true
             fi
           fi
 
       - name: Ensure Gradle wrapper is executable
         run: chmod +x ./gradlew
 
-      - name: Ensure debug keystore exists for debug signingConfig
+      - name: Ensure debug keystore exists for debug unit test builds
         shell: bash
         run: |
           set -euo pipefail
@@ -88,44 +88,58 @@ jobs:
             fi
           fi
 
-      - name: Prepare optional release signing keystore
+      - name: Prepare release signing keystore
         id: signing
         shell: bash
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$SECRET_STORE_PASSWORD" ] && [ -n "$SECRET_KEY_PASSWORD" ]; then
             printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > my-upload-key.jks
-            echo "mode=release" >> "$GITHUB_OUTPUT"
-            echo "Release signing enabled."
+            echo "STORE_PASSWORD=$SECRET_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$SECRET_KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "signing_label=release (configured secret keystore)" >> "$GITHUB_OUTPUT"
+            echo "Release signing enabled using repository secrets."
           else
-            echo "mode=debug" >> "$GITHUB_OUTPUT"
-            echo "Release signing secrets not set; building signed debug APK."
+            CI_PASS="$(openssl rand -hex 16)"
+            keytool -genkeypair \
+              -keystore my-upload-key.jks \
+              -storepass "$CI_PASS" \
+              -keypass "$CI_PASS" \
+              -alias upload \
+              -dname "CN=AegisGuard Release CI,O=AegisGuard,C=US" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000
+            echo "STORE_PASSWORD=$CI_PASS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$CI_PASS" >> "$GITHUB_ENV"
+            echo "signing_label=release (CI-generated upload keystore)" >> "$GITHUB_OUTPUT"
+            echo "Repository signing secrets not configured; generated CI release upload keystore."
           fi
 
-      - name: Run unit tests & build Android APK
+      - name: Run unit tests & build signed Release APK
         shell: bash
-        env:
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          if [ "${{ steps.signing.outputs.mode }}" = "release" ]; then
-            ./gradlew :app:testDebugUnitTest :app:assembleRelease --build-cache --no-daemon --stacktrace
-            APK_SRC="$(find app/build/outputs/apk/release -name '*.apk' ! -name '*-unaligned*' | sort | head -n 1)"
-            SUFFIX=""
-          else
-            ./gradlew :app:testDebugUnitTest :app:assembleDebug --build-cache --no-daemon --stacktrace
-            APK_SRC="$(find app/build/outputs/apk/debug -name '*.apk' ! -name '*-unaligned*' | sort | head -n 1)"
-            SUFFIX="-debug"
-          fi
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease --build-cache --no-daemon --stacktrace
+          APK_SRC="$(find app/build/outputs/apk/release -name '*.apk' ! -name '*-unaligned*' ! -name '*-unsigned*' | sort | head -n 1)"
           test -n "$APK_SRC" && test -f "$APK_SRC"
+          python3 - "$APK_SRC" <<'PY'
+          import sys, zipfile
+          apk_path = sys.argv[1]
+          with zipfile.ZipFile(apk_path) as zf:
+              names = zf.namelist()
+          assert "lib/arm64-v8a/libaegis_yarax.so" in names, "Missing arm64-v8a libaegis_yarax.so"
+          assert "lib/x86_64/libaegis_yarax.so" in names, "Missing x86_64 libaegis_yarax.so"
+          bundled_rules = [n for n in names if n.startswith("assets/") and n.endswith((".yar", ".yara", ".yarc"))]
+          assert not bundled_rules, f"Unexpected bundled rules in APK assets: {bundled_rules}"
+          print(f"Verified Release APK ({apk_path}): native YARA-X ABIs present, 0 bundled rules.")
+          PY
           echo "APK_SRC=$APK_SRC" >> "$GITHUB_ENV"
-          echo "APK_SUFFIX=$SUFFIX" >> "$GITHUB_ENV"
 
       - name: Determine release version & prepare artifacts
         id: meta
@@ -134,7 +148,7 @@ jobs:
           set -euo pipefail
           VERSION_NAME="$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
           if [ -z "$VERSION_NAME" ]; then
-            VERSION_NAME="1.0.0"
+            VERSION_NAME="1.1.0"
           fi
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG_NAME="${GITHUB_REF#refs/tags/}"
@@ -145,7 +159,7 @@ jobs:
             RELEASE_TITLE="AegisGuard v${VERSION_NAME} (Build ${GITHUB_RUN_NUMBER})"
             PRERELEASE="false"
           fi
-          OUT_APK="dist/AegisGuard-${TAG_NAME}-arm64-v8a${APK_SUFFIX}.apk"
+          OUT_APK="dist/AegisGuard-${TAG_NAME}-release.apk"
           cp "$APK_SRC" "$OUT_APK"
           (cd dist && sha256sum "$(basename "$OUT_APK")" > "$(basename "$OUT_APK").sha256")
           echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
@@ -154,14 +168,18 @@ jobs:
           echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
           ls -lh dist/
 
-      - name: Upload APK build artifact
+      - name: Cleanup temporary keystores
+        if: always()
+        run: rm -f my-upload-key.jks
+
+      - name: Upload Release APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: aegisguard-apk-${{ steps.meta.outputs.tag_name }}
+          name: aegisguard-release-apk-${{ steps.meta.outputs.tag_name }}
           path: dist/*
           if-no-files-found: error
 
-      - name: Publish APK to GitHub Releases
+      - name: Publish Release APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag_name }}
@@ -174,8 +192,11 @@ jobs:
             dist/*.apk
             dist/*.sha256
           body: |
-            Automated Android APK release for **AegisGuard** (`arm64-v8a`).
+            Automated Android Release APK for **AegisGuard** (sole VirusTotal YARA-X v1.25.0 native engine for `arm64-v8a` & `x86_64`).
 
-            - **Signing Mode:** `${{ steps.signing.outputs.mode }}`
+            ### What's New
+            - **Mandatory Full-Screen YARA-X Rules Gate:** App access is completely blocked until a valid `.yar` or `.yara` rules file is imported and validated into `/files/customrules/custom_rules.yar` (`compiled.yarc`).
+            - **Built-In Setup Guide:** Step-by-step instructions to search GitHub for `YARA custom rules`, download the Latest Release `.zip`, extract subfolders to locate `.yar`, copy it into Downloads or Internal Storage, and import it directly into AegisGuard.
+            - **Signing Mode:** `${{ steps.signing.outputs.signing_label }}`
             - **Commit:** `${{ github.sha }}`
             - **Checksum:** Included as `.sha256` alongside the APK.

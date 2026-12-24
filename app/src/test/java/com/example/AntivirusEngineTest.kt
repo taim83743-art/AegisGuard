@@ -1,89 +1,112 @@
 package com.example
 
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import com.example.engine.HoneypotManager
+import com.example.engine.MalwareScannerEngine
+import com.example.engine.RuntimeAssetsManager
+import com.example.engine.ScanItem
 import com.example.engine.SignatureDatabaseParser
 import com.example.engine.ThreatCategory
 import com.example.engine.ThreatClassifier
 import com.example.engine.ThreatSeverity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import java.io.ByteArrayOutputStream
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import java.io.File
-import java.security.MessageDigest
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class AntivirusEngineTest {
 
     @get:Rule
     val tempFolder = TemporaryFolder()
 
     @Test
-    fun parseRealCvdHeader_extractsVersionAndSignatureCount() {
-        val raw = "ClamAV-VDB:23 Dec 2026 06-28 +0000:28220:355843:90:8118ebe7bf476187c371b2d1186d9337:sig:builder:1798007280"
-        val padded = raw.toByteArray(Charsets.US_ASCII).copyOf(SignatureDatabaseParser.HEADER_SIZE_BYTES)
-        val header = SignatureDatabaseParser.parseHeaderBytes(padded)
+    fun yaraRulesRequirement_requiresYarOrYaraInCustomRulesDirAndRejectsEmptyOrOtherFormats() {
+        val customRulesDir = File(tempFolder.root, "customrules").apply { mkdirs() }
 
-        assertNotNull(header)
-        assertEquals(28220, header!!.version)
-        assertEquals(355843L, header.signatureCount)
-        assertEquals(90, header.functionalityLevel)
-        assertEquals("8118ebe7bf476187c371b2d1186d9337", header.md5Hex)
-        assertEquals("23 Dec 2026 06-28 +0000", header.buildDate)
+        // By default, YARA-X has no rules and is NOT ready until a .yar / .yara rules file is present.
+        val emptyStatus = SignatureDatabaseParser.inspectLocalDatabase(customRulesDir)
+        assertFalse(emptyStatus.isReady)
+        assertEquals(0L, emptyStatus.totalSignatures)
+        assertFalse(RuntimeAssetsManager.hasUsableDatabase(customRulesDir))
+
+        // Invalid / non-YARA files must be rejected.
+        val txtFile = File(tempFolder.root, "not_rules.txt").apply { writeText("hello world") }
+        val jsonFile = File(tempFolder.root, "legacy.json").apply { writeText("""[{"id":1}]""") }
+        val blankYar = File(tempFolder.root, "empty.yar").apply { writeText("// comments only") }
+        assertFalse(SignatureDatabaseParser.isValidImportCandidate(txtFile))
+        assertFalse(SignatureDatabaseParser.isValidImportCandidate(jsonFile))
+        assertFalse(SignatureDatabaseParser.isValidImportCandidate(blankYar))
+
+        // Valid .yar and .Yara formats must be accepted, and custom_rules.yar makes database ready.
+        val upperYara = File(tempFolder.root, "sample.Yara").apply {
+            writeText("rule UpperYaraTest { strings: \$a = \"malicious\" condition: \$a }")
+        }
+        assertTrue(SignatureDatabaseParser.isValidImportCandidate(upperYara))
+
+        val customRules = File(customRulesDir, RuntimeAssetsManager.CUSTOM_RULES_FILE_NAME).apply {
+            writeText(
+                """
+                rule Android_Test_A : trojan {
+                    strings:
+                        ${'$'}s = "bad_payload"
+                    condition:
+                        ${'$'}s
+                }
+                rule Android_Test_B {
+                    condition:
+                        false
+                }
+                """.trimIndent()
+            )
+        }
+        val extraRules = File(customRulesDir, "extra_mobile.yara").apply {
+            writeText(
+                """
+                rule Android_Extra_C {
+                    strings:
+                        ${'$'}x = "spy_module"
+                    condition:
+                        ${'$'}x
+                }
+                """.trimIndent()
+            )
+        }
+        assertTrue(SignatureDatabaseParser.isValidImportCandidate(customRules))
+        assertTrue(SignatureDatabaseParser.isValidImportCandidate(extraRules))
+        val readyStatus = SignatureDatabaseParser.inspectLocalDatabase(customRulesDir)
+        assertTrue(readyStatus.isReady)
+        assertEquals(3L, readyStatus.totalSignatures)
+        assertEquals(2, readyStatus.customRuleFiles)
+        assertTrue(RuntimeAssetsManager.hasUsableDatabase(customRulesDir))
     }
 
     @Test
-    fun parseHtmlChallengePage_returnsNull() {
-        val html = "<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>"
-        assertNull(SignatureDatabaseParser.parseHeaderBytes(html.toByteArray(Charsets.US_ASCII)))
-    }
+    fun runtimeAssets_freshInstallCreatesCustomRulesDirWithNoBundledRules() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        RuntimeAssetsManager.getYaraRulesDir(context).deleteRecursively()
+        RuntimeAssetsManager.ensureInstalled(context)
 
-    @Test
-    fun verifyArchiveIntegrity_acceptsValidMd5AndRejectsCorruptPayload() {
-        val payload = "sample-compressed-signature-payload-bytes".toByteArray(Charsets.UTF_8)
-        val md5 = MessageDigest.getInstance("MD5").digest(payload).joinToString("") { "%02x".format(it) }
-        val headerStr = "ClamAV-VDB:23 Dec 2026 06-28 +0000:100:42:90:$md5:dsig:test:1700000000"
-        val headerBytes = ByteArray(SignatureDatabaseParser.HEADER_SIZE_BYTES) { ' '.code.toByte() }
-        val src = headerStr.toByteArray(Charsets.US_ASCII)
-        System.arraycopy(src, 0, headerBytes, 0, src.size)
+        val rulesDir = RuntimeAssetsManager.getYaraRulesDir(context)
+        val expectedFile = RuntimeAssetsManager.getCustomRulesFile(context)
+        val expectedCache = RuntimeAssetsManager.getCompiledYarcFile(context)
+        val expectedTemp = RuntimeAssetsManager.getTempValidateFile(context)
 
-        val validFile = File(tempFolder.root, "daily.cvd")
-        validFile.writeBytes(ByteArrayOutputStream().apply {
-            write(headerBytes)
-            write(payload)
-        }.toByteArray())
-
-        val okResult = SignatureDatabaseParser.verifyArchiveIntegrity(validFile)
-        assertTrue(okResult.isSuccess)
-        assertEquals(100, okResult.getOrNull()?.version)
-        assertEquals(42L, okResult.getOrNull()?.signatureCount)
-
-        val corruptFile = File(tempFolder.root, "corrupt.cvd")
-        corruptFile.writeBytes(ByteArrayOutputStream().apply {
-            write(headerBytes)
-            write("tampered-payload-bytes".toByteArray(Charsets.UTF_8))
-        }.toByteArray())
-
-        val failResult = SignatureDatabaseParser.verifyArchiveIntegrity(corruptFile)
-        assertTrue(failResult.isFailure)
-    }
-
-    @Test
-    fun parseEngineLine_parsesInfectedCleanErrorAndExcluded() {
-        val infected = ThreatClassifier.parseEngineLine("/storage/emulated/0/Download/eicar.com: Eicar-Test-Signature FOUND")
-        assertTrue(infected is ThreatClassifier.ParsedLine.Infected)
-        infected as ThreatClassifier.ParsedLine.Infected
-        assertEquals("/storage/emulated/0/Download/eicar.com", infected.path)
-        assertEquals("Eicar-Test-Signature", infected.signature)
-
-        val clean = ThreatClassifier.parseEngineLine("/storage/emulated/0/Download/notes.pdf: OK")
-        assertTrue(clean is ThreatClassifier.ParsedLine.Clean)
-
-        val error = ThreatClassifier.parseEngineLine("/storage/emulated/0/Android/data/foo: Permission denied ERROR")
-        assertTrue(error is ThreatClassifier.ParsedLine.Error)
+        assertTrue(rulesDir.isDirectory)
+        assertTrue(rulesDir.absolutePath.endsWith("/files/customrules"))
+        assertTrue(expectedFile.absolutePath.endsWith("/files/customrules/custom_rules.yar"))
+        assertTrue(expectedCache.absolutePath.endsWith("/files/customrules/compiled.yarc"))
+        assertTrue(expectedTemp.absolutePath.endsWith("/temp_validate.yar"))
+        assertFalse("Fresh install must not ship pre-enabled rules", expectedFile.exists())
+        assertFalse(RuntimeAssetsManager.hasUsableDatabase(context))
     }
 
     @Test
@@ -92,23 +115,24 @@ class AntivirusEngineTest {
         assertEquals(ThreatCategory.TEST_SAMPLE, eicar.category)
         assertEquals(ThreatSeverity.INFO, eicar.severity)
 
-        val trojan = ThreatClassifier.classify("Andr.Trojan.Agent-1012", "/data/app/bad.apk", 1024L, "com.bad.app", "Bad App")
+        val trojan = ThreatClassifier.classify("YaraX.Andr_Trojan_Agent", "/data/app/bad.apk", 1024L, "com.bad.app", "Bad App")
         assertEquals(ThreatCategory.TROJAN, trojan.category)
         assertEquals(ThreatSeverity.HIGH, trojan.severity)
         assertEquals("com.bad.app", trojan.packageName)
+        assertEquals("Bad App", trojan.appLabel)
 
-        val spyware = ThreatClassifier.classify("Andr.Spyware.SpyNote-4", "/data/app/spy.apk", 2048L)
+        val spyware = ThreatClassifier.classify("YaraX.Spyware_SpyNote", "/data/app/spy.apk", 2048L)
         assertEquals(ThreatCategory.SPYWARE, spyware.category)
 
-        val ransom = ThreatClassifier.classify("Andr.Ransomware.Locker-7", "/sdcard/lock.apk", 2048L)
+        val ransom = ThreatClassifier.classify("YaraX.Ransomware_Locker", "/sdcard/lock.apk", 2048L)
         assertEquals(ThreatCategory.RANSOMWARE, ransom.category)
         assertEquals(ThreatSeverity.CRITICAL, ransom.severity)
 
-        val adware = ThreatClassifier.classify("Andr.Adware.HiddenAds-3", "/sdcard/ads.apk", 2048L)
+        val adware = ThreatClassifier.classify("YaraX.Adware_HiddenAds", "/sdcard/ads.apk", 2048L)
         assertEquals(ThreatCategory.ADWARE, adware.category)
         assertEquals(ThreatSeverity.MEDIUM, adware.severity)
 
-        val pua = ThreatClassifier.classify("PUA.Andr.Riskware.Tool-1", "/sdcard/tool.apk", 2048L)
+        val pua = ThreatClassifier.classify("PUA.Riskware_Tool", "/sdcard/tool.apk", 2048L)
         assertEquals(ThreatCategory.PUA, pua.category)
         assertEquals(ThreatSeverity.LOW, pua.severity)
     }
@@ -119,65 +143,85 @@ class AntivirusEngineTest {
         assertTrue(ThreatClassifier.isSystemProtectedPath("/vendor/bin/daemon"))
         assertTrue(ThreatClassifier.isSystemProtectedPath("/apex/com.android.runtime"))
         assertTrue(ThreatClassifier.isSystemProtectedPath("/product/priv-app/SystemUI"))
+        assertTrue(ThreatClassifier.isSystemProtectedPath("/system_ext/priv-app/SystemUI/SystemUI.apk"))
+        assertTrue(ThreatClassifier.isSystemProtectedPath("/odm/app/OemHelper/OemHelper.apk"))
         assertFalse(ThreatClassifier.isSystemProtectedPath("/storage/emulated/0/Download/sample.apk"))
         assertFalse(ThreatClassifier.isSystemProtectedPath("/data/app/~~abc/com.example.test/base.apk"))
     }
 
     @Test
-    fun apkInspector_ignoresBenignAndFlagsHighRiskDropperOrOverlayTrojan() {
-        val benign = com.example.engine.AndroidApkInspector.ApkRiskSignals(
-            permissions = setOf("android.permission.INTERNET"),
-            hasAccessibilityService = false,
-            hasNotificationListener = false,
-            hasDeviceAdmin = false,
-            embeddedPayloads = emptyList(),
-            nativeLibCount = 1,
-            dexCount = 1,
-            packageName = "com.example.notes",
-            appLabel = "Notes",
-            isSystemApp = false
-        )
-        assertNull(com.example.engine.AndroidApkInspector.evaluateSignals(benign))
+    fun trustedSystemAppDecision_protectsUpdatedSystemAndPlatformSignedApps() {
+        val flagSystem = android.content.pm.ApplicationInfo.FLAG_SYSTEM
+        val flagUpdatedSystem = android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP
 
-        val trojan = com.example.engine.AndroidApkInspector.ApkRiskSignals(
-            permissions = setOf(
-                "android.permission.SYSTEM_ALERT_WINDOW",
-                "android.permission.REQUEST_INSTALL_PACKAGES",
-                "android.permission.INTERNET"
-            ),
-            hasAccessibilityService = true,
-            hasNotificationListener = false,
-            hasDeviceAdmin = false,
-            embeddedPayloads = emptyList(),
-            nativeLibCount = 0,
-            dexCount = 1,
-            packageName = "com.bad.helper",
-            appLabel = "Update Service",
-            isSystemApp = false
+        assertTrue(
+            ThreatClassifier.isTrustedSystemAppDecision(
+                packageName = "com.android.chrome",
+                filePath = "/data/app/~~xyz/com.android.chrome-1/base.apk",
+                knownSystemFlag = false,
+                installedAppFlags = flagSystem or flagUpdatedSystem,
+                hasPlatformSignature = false
+            )
         )
-        val finding = com.example.engine.AndroidApkInspector.evaluateSignals(trojan)
-        assertNotNull(finding)
-        assertEquals(ThreatCategory.TROJAN, finding!!.category)
-        assertTrue(finding.reason.contains("Accessibility"))
-
-        val dropperSystem = trojan.copy(
-            embeddedPayloads = listOf("assets/payload.apk"),
-            isSystemApp = true
+        assertTrue(
+            ThreatClassifier.isTrustedSystemAppDecision(
+                packageName = "com.samsung.android.example",
+                filePath = "/data/app/~~xyz/com.samsung.android.example/base.apk",
+                knownSystemFlag = false,
+                installedAppFlags = 0,
+                hasPlatformSignature = true
+            )
         )
-        assertNull(com.example.engine.AndroidApkInspector.evaluateSignals(dropperSystem))
+        assertFalse(
+            ThreatClassifier.isTrustedSystemAppDecision(
+                packageName = "com.untrusted.sideload",
+                filePath = "/storage/emulated/0/Download/sketchy.apk",
+                knownSystemFlag = false,
+                installedAppFlags = 0,
+                hasPlatformSignature = false
+            )
+        )
     }
 
     @Test
     fun prioritizeItems_scansHighRiskPackagesAndScriptsBeforePhotos() {
-        val photo = com.example.engine.ScanItem("/sdcard/Pictures/cat.jpg", 2_000_000L, 1L)
-        val zip = com.example.engine.ScanItem("/sdcard/Download/bundle.zip", 500_000L, 1L)
-        val apk = com.example.engine.ScanItem("/sdcard/Download/new_app.apk", 12_000_000L, 1L, isApp = true)
-        val dlDoc = com.example.engine.ScanItem("/sdcard/Download/readme.txt", 1_000L, 1L)
+        val photo = ScanItem("/sdcard/Pictures/cat.jpg", 2_000_000L, 1L)
+        val zip = ScanItem("/sdcard/Download/bundle.zip", 500_000L, 1L)
+        val apk = ScanItem("/sdcard/Download/new_app.apk", 12_000_000L, 1L, isApp = true)
+        val dlDoc = ScanItem("/sdcard/Download/readme.txt", 1_000L, 1L)
 
-        val ordered = com.example.engine.MalwareScannerEngine.prioritizeItems(listOf(photo, zip, apk, dlDoc))
+        val ordered = MalwareScannerEngine.prioritizeItems(listOf(photo, zip, apk, dlDoc))
         assertEquals(apk.path, ordered[0].path)
         assertEquals(zip.path, ordered[1].path)
         assertEquals(dlDoc.path, ordered[2].path)
         assertEquals(photo.path, ordered[3].path)
+    }
+
+    @Test
+    fun honeypotCanaryFiles_haveValidMagicBytesAndNoEicar() {
+        val dirs = HoneypotManager.DECOY_RELATIVE_DIRS
+        assertEquals(4, dirs.size)
+        assertTrue(dirs.contains("000_System_Backup_Vault"))
+        assertTrue(dirs.contains("Documents/.sys_recovery_cache"))
+        assertTrue(dirs.contains("Download/00_Important_Records"))
+        assertTrue(dirs.contains("zzz_Archive_DoNotDelete"))
+
+        val specs = HoneypotManager.CANARY_SPECS
+        assertEquals(5, specs.size)
+        for (spec in specs) {
+            val bytes = HoneypotManager.buildCanaryBytes(spec)
+            assertEquals(spec.targetSizeBytes, bytes.size)
+            for (i in spec.magicHeader.indices) {
+                assertEquals("Magic header mismatch for ${spec.fileName}", spec.magicHeader[i], bytes[i])
+            }
+            if (spec.trailerBytes.isNotEmpty()) {
+                val start = bytes.size - spec.trailerBytes.size
+                for (i in spec.trailerBytes.indices) {
+                    assertEquals("Trailer mismatch for ${spec.fileName}", spec.trailerBytes[i], bytes[start + i])
+                }
+            }
+            val text = String(bytes, Charsets.ISO_8859_1)
+            assertFalse("Must never contain EICAR string", text.contains("EICAR-STANDARD"))
+        }
     }
 }

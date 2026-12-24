@@ -35,12 +35,14 @@ class AppInstallReceiver : BroadcastReceiver() {
                 val prefs = PreferencesManager(context).settingsFlow.first()
                 if (!prefs.scanApksOnInstall) return@launch
                 if (!RuntimeAssetsManager.hasUsableDatabase(context)) return@launch
-                if (!RuntimeAssetsManager.isArm64Supported()) return@launch
 
                 val pm = context.packageManager
                 val appInfo = pm.getApplicationInfo(pkgName, 0)
-                val label = runCatching { pm.getApplicationLabel(appInfo).toString() }.getOrDefault(pkgName)
                 val apkPath = appInfo.publicSourceDir?.takeIf { it.isNotBlank() } ?: appInfo.sourceDir ?: return@launch
+                if (ThreatClassifier.isTrustedSystemApp(context, pkgName, apkPath, false)) {
+                    return@launch
+                }
+                val label = runCatching { pm.getApplicationLabel(appInfo).toString() }.getOrDefault(pkgName)
                 val apkFile = File(apkPath)
                 if (!apkFile.exists() || !apkFile.canRead()) return@launch
 
@@ -52,7 +54,8 @@ class AppInstallReceiver : BroadcastReceiver() {
                             modifiedAt = apkFile.lastModified(),
                             isApp = true,
                             packageName = pkgName,
-                            appLabel = label
+                            appLabel = label,
+                            isSystemApp = false
                         )
                     ),
                     totalBytes = apkFile.length().coerceAtLeast(1L),
@@ -137,6 +140,9 @@ class BootReceiver : BroadcastReceiver() {
                 }
                 if (prefs.backgroundMonitorEnabled) {
                     RealtimeMonitorService.start(context)
+                }
+                if (prefs.honeypotEnabled) {
+                    HoneypotWatcherService.start(context)
                 }
             } finally {
                 pendingResult.finish()

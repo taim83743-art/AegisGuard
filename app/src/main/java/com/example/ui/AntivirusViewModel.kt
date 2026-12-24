@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.EngineDatabase
+import com.example.data.HoneypotIncidentEntity
 import com.example.data.PreferencesManager
 import com.example.data.ProtectionSettings
 import com.example.data.QuarantineEntity
@@ -16,6 +17,8 @@ import com.example.engine.DatabaseStatus
 import com.example.engine.DatabaseUpdateManager
 import com.example.engine.DbUpdateProgress
 import com.example.engine.EngineDiagnostics
+import com.example.engine.HoneypotManager
+import com.example.engine.HoneypotWatcherService
 import com.example.engine.MalwareScannerEngine
 import com.example.engine.OverlayAlertManager
 import com.example.engine.PrivilegedRemovalManager
@@ -92,7 +95,10 @@ data class AntivirusUiState(
     val statusSnackbar: String? = null,
     val showLicenseDialog: Boolean = false,
     val licenseText: String = "",
-    val eicarSampleActive: Boolean = false
+    val eicarSampleActive: Boolean = false,
+    val isCheckingInitialRules: Boolean = true,
+    val rulesImportErrorTitle: String? = null,
+    val rulesImportErrorDetail: String? = null
 )
 
 class AntivirusViewModel(application: Application) : AndroidViewModel(application) {
@@ -125,6 +131,9 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
     val cachedCleanCount: StateFlow<Int> = dao.observeCleanCacheCount()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
 
+    val honeypotIncidents: StateFlow<List<HoneypotIncidentEntity>> = dao.observeHoneypotIncidents()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
     private var scanJob: Job? = null
 
     private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { _, _ ->
@@ -132,12 +141,16 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     init {
+        runCatching { RuntimeAssetsManager.ensureInstalled(context) }
         runCatching { Shizuku.addRequestPermissionResultListener(shizukuPermissionListener) }
         refreshEnvironmentAndDatabase()
         viewModelScope.launch(Dispatchers.IO) {
             val current = prefsManager.settingsFlow.first()
             if (current.backgroundMonitorEnabled) {
                 RealtimeMonitorService.start(context)
+            }
+            if (current.honeypotEnabled) {
+                HoneypotWatcherService.start(context)
             }
         }
     }
@@ -150,12 +163,19 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
     fun refreshEnvironmentAndDatabase() {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { RuntimeAssetsManager.ensureInstalled(context) }
+            val rulesDir = RuntimeAssetsManager.getYaraRulesDir(context)
             val diag = RuntimeAssetsManager.getDiagnostics(context)
-            val dbStatus = SignatureDatabaseParser.inspectLocalDatabase(RuntimeAssetsManager.getDatabaseDir(context))
+            val dbStatus = SignatureDatabaseParser.inspectLocalDatabase(rulesDir)
+            if (dbStatus.isReady && com.example.engine.YaraXNativeBridge.isNativeAvailable()) {
+                com.example.engine.YaraXNativeBridge.ensureDirectoryRulesLoaded(
+                    rulesDir,
+                    RuntimeAssetsManager.getCompiledYarcFile(context)
+                )
+            }
             val appsCount = runCatching {
                 context.packageManager.getInstalledApplications(0).size
             }.getOrDefault(0)
-            val sampleExists = File(RuntimeAssetsManager.getVerificationDir(context), "eicar_test_sample.txt").exists()
+            val sampleExists = File(RuntimeAssetsManager.getVerificationDir(context), "engine_health_check.txt").exists()
 
             val pendingUninstalls = dao.getPendingUninstallThreats()
             for (threat in pendingUninstalls) {
@@ -170,7 +190,8 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
                     diagnostics = diag,
                     dbStatus = dbStatus,
                     installedAppsCount = appsCount,
-                    eicarSampleActive = sampleExists
+                    eicarSampleActive = sampleExists,
+                    isCheckingInitialRules = false
                 )
             }
         }
@@ -195,7 +216,7 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
             context = context,
             itemName = "Sample Detection Preview",
             malwareType = "Trojan",
-            signature = "Preview.UI.Test-Only",
+            signature = "YaraX.Preview.Test-Only",
             filePath = "",
             packageName = "com.example.preview",
             isPreview = true
@@ -225,6 +246,16 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
         forceFullRescan: Boolean = false
     ) {
         if (scanJob?.isActive == true) return
+        if (!RuntimeAssetsManager.hasUsableDatabase(context)) {
+            _uiState.update {
+                it.copy(
+                    currentDestination = AppDestination.DATABASE,
+                    statusSnackbar = "YARA-X requires a .yar or .yara rules file in files/customrules/custom_rules.yar before scanning."
+                )
+            }
+            return
+        }
+
         scanJob = viewModelScope.launch(Dispatchers.IO) {
             val currentSettings = prefsManager.settingsFlow.first()
             _uiState.update {
@@ -289,12 +320,18 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun runEicarVerificationTest() {
         if (scanJob?.isActive == true) return
+        if (!RuntimeAssetsManager.hasUsableDatabase(context)) {
+            _uiState.update {
+                it.copy(statusSnackbar = "Import a .yar or .yara rules file into files/customrules/custom_rules.yar first.")
+            }
+            return
+        }
         scanJob = viewModelScope.launch(Dispatchers.IO) {
-            val sample = MalwareScannerEngine.createEicarVerificationFile(context)
+            val sample = MalwareScannerEngine.createSelfCheckFile(context)
             _uiState.update {
                 it.copy(
                     eicarSampleActive = true,
-                    scanProgress = ScanProgressState.Preparing(ScanMode.CUSTOM, "Running engine verification test…")
+                    scanProgress = ScanProgressState.Preparing(ScanMode.CUSTOM, "Running YARA-X engine health check…")
                 )
             }
             val currentSettings = prefsManager.settingsFlow.first()
@@ -310,15 +347,17 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
                 onProgress = { progress -> _uiState.update { it.copy(scanProgress = progress) } }
             )
             persistScanResult(result)
+            MalwareScannerEngine.removeSelfCheckFile(context)
             _uiState.update {
                 it.copy(
+                    eicarSampleActive = false,
                     scanProgress = ScanProgressState.Idle,
                     lastCompletedResult = result,
                     showingScanResultBanner = true,
-                    statusSnackbar = when {
-                        result.threats.isNotEmpty() -> "Verification passed: engine detected the harmless test sample."
-                        result.status == ScanOutcome.ERROR -> result.errorMessage ?: "Verification test could not execute."
-                        else -> "Test file scanned clean. Confirm your signature database is up to date."
+                    statusSnackbar = when (result.status) {
+                        ScanOutcome.CLEAN -> "Health check passed: VirusTotal YARA-X engine and custom_rules.yar are working properly."
+                        ScanOutcome.ERROR -> result.errorMessage ?: "Health check could not execute."
+                        else -> "Health check finished (${result.status.name.lowercase()})."
                     }
                 )
             }
@@ -328,13 +367,13 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun cleanupEicarSample() {
         viewModelScope.launch(Dispatchers.IO) {
-            MalwareScannerEngine.removeEicarVerificationFile(context)
-            val samplePath = File(RuntimeAssetsManager.getVerificationDir(context), "eicar_test_sample.txt").absolutePath
+            MalwareScannerEngine.removeSelfCheckFile(context)
+            val samplePath = File(RuntimeAssetsManager.getVerificationDir(context), "engine_health_check.txt").absolutePath
             dao.deleteActiveThreatByPath(samplePath)
             _uiState.update {
                 it.copy(
                     eicarSampleActive = false,
-                    statusSnackbar = "Verification test file removed."
+                    statusSnackbar = "Health check file cleaned up."
                 )
             }
         }
@@ -410,7 +449,7 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
                 succeeded = result.success,
                 error = result.errorDetail
             )
-            val updatedDbStatus = SignatureDatabaseParser.inspectLocalDatabase(RuntimeAssetsManager.getDatabaseDir(context))
+            val updatedDbStatus = SignatureDatabaseParser.inspectLocalDatabase(RuntimeAssetsManager.getYaraRulesDir(context))
             val diag = RuntimeAssetsManager.getDiagnostics(context)
             _uiState.update {
                 it.copy(
@@ -434,7 +473,9 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
                     isUpdatingDb = true,
                     updateFeedbackMessage = null,
                     updateFeedbackIsError = false,
-                    dbUpdateProgress = DbUpdateProgress.Verifying("Selected database file")
+                    rulesImportErrorTitle = null,
+                    rulesImportErrorDetail = null,
+                    dbUpdateProgress = DbUpdateProgress.Verifying("Validating with VirusTotal YARA-X")
                 )
             }
             val result = dbUpdater.importLocalDatabase(uri)
@@ -442,7 +483,7 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
                 dao.clearCleanCache()
                 prefsManager.recordUpdateCheck(System.currentTimeMillis(), true, null)
             }
-            val updatedDbStatus = SignatureDatabaseParser.inspectLocalDatabase(RuntimeAssetsManager.getDatabaseDir(context))
+            val updatedDbStatus = SignatureDatabaseParser.inspectLocalDatabase(RuntimeAssetsManager.getYaraRulesDir(context))
             val diag = RuntimeAssetsManager.getDiagnostics(context)
             _uiState.update {
                 it.copy(
@@ -450,9 +491,35 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
                     dbUpdateProgress = DbUpdateProgress.Idle,
                     dbStatus = updatedDbStatus,
                     diagnostics = diag,
+                    isCheckingInitialRules = false,
                     updateFeedbackMessage = if (result.success) result.summary else "${result.summary}: ${result.errorDetail.orEmpty()}",
                     updateFeedbackIsError = !result.success,
+                    rulesImportErrorTitle = if (result.success) null else result.summary,
+                    rulesImportErrorDetail = if (result.success) null else (result.errorDetail ?: result.summary),
                     statusSnackbar = result.summary
+                )
+            }
+        }
+    }
+
+    fun dismissRulesImportError() {
+        _uiState.update { it.copy(rulesImportErrorTitle = null, rulesImportErrorDetail = null) }
+    }
+
+    fun removeCustomRules() {
+        if (_uiState.value.isUpdatingDb) return
+        viewModelScope.launch(Dispatchers.IO) {
+            dbUpdater.removeCustomRules()
+            dao.clearCleanCache()
+            val updatedDbStatus = SignatureDatabaseParser.inspectLocalDatabase(RuntimeAssetsManager.getYaraRulesDir(context))
+            val diag = RuntimeAssetsManager.getDiagnostics(context)
+            _uiState.update {
+                it.copy(
+                    dbStatus = updatedDbStatus,
+                    diagnostics = diag,
+                    updateFeedbackMessage = "Cleared custom rules from files/customrules/. Import a .yar or .yara file to enable YARA-X scanning.",
+                    updateFeedbackIsError = false,
+                    statusSnackbar = "Custom YARA-X rules cleared."
                 )
             }
         }
@@ -475,12 +542,9 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun openRemovalConfirmation(preselectAll: Boolean = false) {
-        val currentThreats = activeThreats.value.filter { !it.isSystemProtected }
-        val selected = if (preselectAll || _uiState.value.selectedThreatIds.isEmpty()) {
-            currentThreats.map { it.id }.toSet()
-        } else {
-            _uiState.value.selectedThreatIds
-        }
+        val selectableIds = activeThreats.value.filter { !it.isSystemProtected }.map { it.id }.toSet()
+        val currentSelected = _uiState.value.selectedThreatIds intersect selectableIds
+        val selected = if (preselectAll || currentSelected.isEmpty()) selectableIds else currentSelected
         _uiState.update {
             it.copy(
                 selectedThreatIds = selected,
@@ -538,14 +602,14 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
                             } else {
                                 allOk = false
                             }
-                            messages.add("${threat.appLabel ?: threat.packageName}: ${res.message}")
+                            messages.add("${threat.appLabel ?: threat.packageName} (${threat.packageName}): ${res.message}")
                         } else {
                             dao.updateThreatAction(threat.id, ThreatAction.UNINSTALL_REQUESTED.name)
                             if (!uninstallLaunched) {
                                 uninstallLaunched = true
                                 launchUninstall(remediationManager.createOfficialUninstallIntent(threat.packageName))
                             }
-                            messages.add("${threat.appLabel ?: threat.packageName}: awaiting Android uninstall confirmation.")
+                            messages.add("${threat.appLabel ?: threat.packageName} (${threat.packageName}): awaiting Android uninstall confirmation.")
                         }
                     }
                     quarantineFiles -> {
@@ -688,11 +752,53 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun setInFlightDownloadGuard(enabled: Boolean) {
+        viewModelScope.launch {
+            prefsManager.setInFlightDownloadGuard(enabled)
+            _uiState.update {
+                it.copy(statusSnackbar = if (enabled) "In-flight download blocker enabled." else "In-flight download blocker paused.")
+            }
+        }
+    }
+
+    fun setHoneypotEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            prefsManager.setHoneypotEnabled(enabled)
+            if (enabled) HoneypotWatcherService.start(context, reload = true)
+            else HoneypotWatcherService.stop(context)
+            _uiState.update {
+                it.copy(statusSnackbar = if (enabled) "Ransomware Canary shield active." else "Ransomware Canary shield paused.")
+            }
+        }
+    }
+
+    fun verifyAndRepairHoneypots() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val report = HoneypotManager.initializeOrRepairAll(context)
+            val modeLabel = if (report.usingSharedStorage) "shared storage" else "app-specific fallback"
+            _uiState.update {
+                it.copy(
+                    statusSnackbar = "Canary check: ${report.healthyCount}/${report.totalCanaryFiles} healthy in $modeLabel (${report.decoyDirectories.size} vaults)."
+                )
+            }
+            if (prefsManager.settingsFlow.first().honeypotEnabled) {
+                HoneypotWatcherService.start(context, reload = true)
+            }
+        }
+    }
+
+    fun clearHoneypotIncidents() {
+        viewModelScope.launch(Dispatchers.IO) {
+            dao.clearHoneypotIncidents()
+            _uiState.update { it.copy(statusSnackbar = "Canary incident log cleared.") }
+        }
+    }
+
     fun openOpenSourceLicenses() {
         viewModelScope.launch(Dispatchers.IO) {
             val text = runCatching {
-                context.assets.open("legal/gpl_v2_license.txt").bufferedReader().use { it.readText() }
-            }.getOrDefault("GNU General Public License v2.0 (GPL-2.0)\nSee LICENSE in the source repository.")
+                context.assets.open("legal/engine_notices.txt").bufferedReader().use { it.readText() }
+            }.getOrDefault("AegisGuard Open-Source Notices\nSee LICENSE in the source repository.")
             _uiState.update { it.copy(showLicenseDialog = true, licenseText = text) }
         }
     }

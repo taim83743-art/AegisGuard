@@ -9,8 +9,6 @@ import java.io.File
 /**
  * Builds honest, scoped-storage-compliant scan plans for accessible device files
  * and installed application APKs. Counts inaccessible entries transparently.
- *
- * Adapted from ClamGuard's ScanPlanner (GPL-2.0).
  */
 object ScanPlanner {
 
@@ -140,6 +138,7 @@ object ScanPlanner {
             if (isExcluded(abs, excludedRoots) || !seenPaths.add(abs)) continue
 
             val size = apkFile.length().coerceAtLeast(1L)
+            val isSystem = (app.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
             items.add(
                 ScanItem(
                     path = abs,
@@ -147,7 +146,8 @@ object ScanPlanner {
                     modifiedAt = apkFile.lastModified(),
                     isApp = true,
                     packageName = app.packageName,
-                    appLabel = label
+                    appLabel = label,
+                    isSystemApp = isSystem
                 )
             )
             added++
@@ -168,7 +168,8 @@ object ScanPlanner {
                                 modifiedAt = splitFile.lastModified(),
                                 isApp = true,
                                 packageName = app.packageName,
-                                appLabel = label
+                                appLabel = label,
+                                isSystemApp = isSystem
                             )
                         )
                         totalBytes += splitSize
@@ -220,10 +221,11 @@ object ScanPlanner {
         return CollectionStats(filesAdded = 1, bytes = size)
     }
 
-    private fun buildExcludedRoots(context: Context): Set<String> = setOf(
-        RuntimeAssetsManager.getQuarantineDir(context).absolutePath,
-        RuntimeAssetsManager.getRuntimeRoot(context).absolutePath
-    )
+    private fun buildExcludedRoots(context: Context): Set<String> = buildSet {
+        add(RuntimeAssetsManager.getQuarantineDir(context).absolutePath)
+        add(RuntimeAssetsManager.getYaraRulesDir(context).absolutePath)
+        HoneypotManager.getDecoyDirectories(context).forEach { add(it.absolutePath) }
+    }
 
     private fun isExcluded(path: String, excludedRoots: Set<String>): Boolean =
         excludedRoots.any { root -> path == root || path.startsWith("$root/") }
