@@ -306,6 +306,57 @@ class DatabaseUpdateManager(private val context: Context) {
                 function provider(pr)
                 function is_malware()
             }
+            module dotnet {
+                function is_dotnet()
+                function version()
+                function entry_point()
+                function number_of_streams()
+                function number_of_sections()
+                function resource_count()
+            }
+            module cuckoo {
+                function network_dns(domain)
+                function network_http(url)
+                function file_access(path)
+                function registry_key(key)
+                function command_line(cmd)
+            }
+            module pe {
+                function number_of_sections()
+                function machine()
+                function timestamp()
+                function entry_point()
+                function checksum()
+                function rich_signature()
+                function section_name(i)
+                function section_raw_data_offset(i)
+                function section_raw_data_size(i)
+                function section_virtual_address(i)
+                function section_virtual_size(i)
+                function section_characteristics(i)
+            }
+            module elf {
+                function type()
+                function machine()
+                function entry_point()
+                function number_of_sections()
+                function section_name(i)
+                function number_of_segments()
+            }
+            module math {
+                function entropy(offset, size)
+                function monte_carlo_pi(offset, size)
+                function serial_correlation(offset, size)
+                function mean(offset, size)
+            }
+            module time {
+                function now()
+            }
+            module hash {
+                function md5(offset, size)
+                function sha256(offset, size)
+                function sha1(offset, size)
+            }
         """.trimIndent()
         parts.add("00_stubs.yar" to moduleStubs)
 
