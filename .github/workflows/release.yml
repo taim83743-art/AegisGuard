@@ -20,7 +20,7 @@ jobs:
   build-and-release:
     name: Test, Build APK & Publish Release
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
@@ -194,9 +194,9 @@ jobs:
           body: |
             Automated Android Release APK for **AegisGuard** (sole VirusTotal YARA-X v1.25.0 native engine for `arm64-v8a` & `x86_64`).
 
-            ### What's New
+            ### What's New & Improvements
+            - **Expanded YARA Rule Size Limit (up to 64 MB):** Raised file import limits from 16 MB to 64 MB (and archive downloads up to 128 MB) to seamlessly accept massive third-party YARA rule collections.
             - **Mandatory Full-Screen YARA-X Rules Gate:** App access is completely blocked until a valid `.yar` or `.yara` rules file is imported and validated into `/files/customrules/custom_rules.yar` (`compiled.yarc`).
-            - **Built-In Setup Guide:** Step-by-step instructions to search GitHub for `YARA custom rules`, download the Latest Release `.zip`, extract subfolders to locate `.yar`, copy it into Downloads or Internal Storage, and import it directly into AegisGuard.
             - **Signing Mode:** `${{ steps.signing.outputs.signing_label }}`
             - **Commit:** `${{ github.sha }}`
             - **Checksum:** Included as `.sha256` alongside the APK.

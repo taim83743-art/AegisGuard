@@ -27,8 +27,8 @@ class DatabaseUpdateManager(private val context: Context) {
         private const val USER_AGENT = "AegisGuard-YaraX-Updater/1.0"
         private const val CONNECT_TIMEOUT_MS = 25_000
         private const val READ_TIMEOUT_MS = 90_000
-        private const val MAX_ARCHIVE_BYTES = 24 * 1024 * 1024
-        private const val MAX_RULE_FILE_BYTES = 16 * 1024 * 1024
+        private const val MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
+        private const val MAX_RULE_FILE_BYTES = 64 * 1024 * 1024
         private const val BUFFER_SIZE = 32_768
     }
 
