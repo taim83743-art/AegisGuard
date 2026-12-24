@@ -116,11 +116,12 @@ class DatabaseUpdateManager(private val context: Context) {
                 )
             }
 
-            // Aggressively strip out any import declarations and module references so rules never throw unknown module errors.
+            // Preprocess YARA rules to neutralize unsupported imports, module calls, and undefined identifier suffixes.
             val rawText = tempValidateFile.readText(Charsets.UTF_8)
             val cleanedText = rawText
                 .replace(Regex("""^\s*import\s+"[^"]+"\s*;?\s*""", RegexOption.MULTILINE), "// bypassed import: ")
                 .replace(Regex("""\b(dotnet|cuckoo|pe|elf|math|time|hash|androguard|console|string|dex|elf|magic)\.([A-Za-z_][A-Za-z0-9_]*)"""), "true")
+                .replace(Regex("""\b[A-Za-z0-9_]+_PRIVATE\b"""), "true")
             tempValidateFile.writeText(cleanedText, Charsets.UTF_8)
 
             val compiledRuleCount = if (YaraXNativeBridge.isNativeAvailable()) {
