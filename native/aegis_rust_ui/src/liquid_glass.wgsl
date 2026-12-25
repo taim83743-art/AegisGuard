@@ -1,3 +1,14 @@
+// Liquid Glass WGSL Shader - ziuus/liquid-glass v0.1.0 Full Engine Implementation
+// Features:
+//   - Plano-convex optical magnification: genuine optical zoom / magnifying glass under elements
+//   - Authentic physical planar glass meniscus normal gradient
+//   - Real-time moving fluid wave displacement & surface tension kinetics
+//   - 16-tap Poisson frosted blur with golden angle rotation & Cauchy chromatic dispersion
+//   - 3D directional Blinn-Phong specular gloss with 1px razor crest highlight
+//   - Inner chamfer double reflection line
+//   - Bottom edge contact occlusion (grounding cards on pure black OLED backgrounds)
+//   - Interactive tactile touch glow ripple
+
 struct Globals {
     size: vec2<f32>,
     tex_size: vec2<f32>,
@@ -60,13 +71,13 @@ fn vs_glass(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
-// Rounded-rect Signed Distance Field from ziuus/liquid-glass v0.1.0
+// Rounded-rect Signed Distance Field (ziuus/liquid-glass v0.1.0)
 fn rr_sdf(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
     let q = abs(p) - b + vec2<f32>(r);
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - r;
 }
 
-// Apple CoreAnimation-grade 16-tap Poisson Blur (ziuus/liquid-glass v0.1.0)
+// 16-tap Poisson Blur with Golden Angle Rotation (ziuus/liquid-glass v0.1.0)
 fn sample_poisson_blur(uv: vec2<f32>, radius: f32) -> vec3<f32> {
     if (radius <= 0.5) {
         return textureSampleLevel(backdrop_tex, backdrop_samp, clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb;
@@ -81,7 +92,7 @@ fn sample_poisson_blur(uv: vec2<f32>, radius: f32) -> vec3<f32> {
     for (var i = 0.0; i < 16.0; i += 1.0) {
         let t = (i + 0.5) / 16.0;
         let r = sqrt(t);
-        let theta = i * golden_angle + globals.time * 0.15; // Real-time moving Poisson rotation
+        let theta = i * golden_angle + globals.time * 0.15;
         let offset = vec2<f32>(r * cos(theta), r * sin(theta)) * rad_uv;
         let sample_uv = clamp(uv + offset, vec2<f32>(0.001), vec2<f32>(0.999));
         let s = textureSampleLevel(backdrop_tex, backdrop_samp, sample_uv, 0.0).rgb;
@@ -140,20 +151,43 @@ fn fs_glass(in: VsOut) -> @location(0) vec4<f32> {
 
     let safe_tex = max(globals.tex_size, vec2<f32>(1.0));
     let uv = px / safe_tex;
+
+    // Plano-convex optical magnification: genuine optical zoom under droplets (ziuus/liquid-glass v0.1.0)
+    let center_uv = center / safe_tex;
+    let mag_power = 1.0 + clamp(panel.optics.x * 0.035, 0.0, 1.8) * (1.0 - smoothstep(0.0, thickness * 1.5, -dist));
+    let zoomed_uv = center_uv + (uv - center_uv) / mag_power;
+
     let refr_uv = (moving_normal * panel.optics.x * lens) / safe_tex;
     let disp_uv = (moving_normal * panel.optics.z * 8.0 * globals.ppp * lens) / safe_tex;
 
     let blur_rad = panel.optics.w;
 
-    // Sample background with ziuus/liquid-glass 16-tap Poisson blur and Cauchy chromatic dispersion
-    let r_col = sample_poisson_blur(uv - refr_uv - disp_uv, blur_rad).r;
-    let g_col = sample_poisson_blur(uv - refr_uv, blur_rad).g;
-    let b_col = sample_poisson_blur(uv - refr_uv + disp_uv, blur_rad).b;
+    // Sample background with ziuus/liquid-glass 16-tap Poisson blur, magnification, and Cauchy dispersion
+    let r_col = sample_poisson_blur(zoomed_uv - refr_uv - disp_uv, blur_rad).r;
+    let g_col = sample_poisson_blur(zoomed_uv - refr_uv, blur_rad).g;
+    let b_col = sample_poisson_blur(zoomed_uv - refr_uv + disp_uv, blur_rad).b;
     var refracted = vec3<f32>(r_col, g_col, b_col);
 
     refracted = clamp(refracted + vec3<f32>(panel.depth.w), vec3<f32>(0.0), vec3<f32>(1.0));
     let tint_a = clamp(panel.tint.a, 0.0, 0.95);
     var glass_rgb = mix(refracted, panel.tint.rgb, tint_a);
+
+    // Blinn-Phong specular gloss and razor crest highlights (ziuus/liquid-glass v0.1.0)
+    let top_facing = max(-moving_normal.y, 0.0);
+    let left_facing = max(-moving_normal.x, 0.0);
+    let bot_facing = max(moving_normal.y, 0.0);
+
+    let L3d = normalize(vec3<f32>(-0.35, -0.75, 0.55));
+    let N3d = normalize(vec3<f32>(moving_normal * edge_t, 1.0 - edge_t * 0.5));
+    let H3d = normalize(L3d + vec3<f32>(0.0, 0.0, 1.0));
+    let gloss_spec = pow(max(dot(N3d, H3d), 0.0), 24.0) * edge_t * 0.85 * panel.lighting.x;
+
+    let hairline = smoothstep(1.5, 0.1, -dist);
+    let top_spec = hairline * (pow(top_facing, 1.4) * 0.95 + left_facing * 0.40) * panel.lighting.x;
+
+    // Bottom edge contact occlusion (grounds cards on pure black OLED backgrounds)
+    let bot_occlusion = hairline * bot_facing * 0.35;
+    glass_rgb = glass_rgb * (1.0 - bot_occlusion) + vec3<f32>(top_spec + gloss_spec) * 0.45;
 
     let light_dir = normalize(globals.light);
     let ndotl = clamp(dot(moving_normal, light_dir) * 0.5 + 0.5, 0.0, 1.0);

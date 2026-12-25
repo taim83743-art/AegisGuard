@@ -1,3 +1,4 @@
+use crate::glass_engine::{GlassCard, GlassSlider, GlassToggle, GlassTransition, Material, Shape, Spring, SpringParams};
 use crate::glass_renderer::{BackdropTheme, GlassPanelDesc};
 use crate::models::{UiAction, UiSnapshot};
 use egui::{
@@ -13,6 +14,14 @@ pub struct AegisEguiApp {
     pub touch_glow: f32,
     pub insets: [f32; 4], // top, bottom, left, right in logical points
     pub time: f32,
+    pub last_frame_time: f32,
+    pub dock_tab_spring: Spring,
+    pub mode_chip_spring: Spring,
+    pub activity_subtab_spring: Spring,
+    pub theme_tab_spring: Spring,
+    pub sensitivity_slider: f32,
+    pub archive_depth_slider: f32,
+    pub transition: GlassTransition,
     styles_configured: bool,
     last_dark: bool,
 }
@@ -27,6 +36,14 @@ impl Default for AegisEguiApp {
             touch_glow: 0.0,
             insets: [28.0, 24.0, 0.0, 0.0],
             time: 0.0,
+            last_frame_time: 0.0,
+            dock_tab_spring: Spring::with_params(0.0, SpringParams::smooth()),
+            mode_chip_spring: Spring::with_params(0.0, SpringParams::smooth()),
+            activity_subtab_spring: Spring::with_params(0.0, SpringParams::smooth()),
+            theme_tab_spring: Spring::with_params(0.0, SpringParams::smooth()),
+            sensitivity_slider: 0.85,
+            archive_depth_slider: 0.60,
+            transition: GlassTransition::new(),
             styles_configured: false,
             last_dark: true,
         }
@@ -128,6 +145,43 @@ impl AegisEguiApp {
             self.touch_glow = (self.touch_glow - dt * 2.2).max(0.0);
         }
         self.panels.clear();
+
+        // Step ziuus/liquid-glass spring physics
+        self.dock_tab_spring.update(dt);
+        self.mode_chip_spring.update(dt);
+        self.activity_subtab_spring.update(dt);
+        self.theme_tab_spring.update(dt);
+        self.transition.update(dt);
+
+        let target_tab = match self.state.destination.as_str() {
+            "ACTIVITY" => 1.0,
+            "DATABASE" => 2.0,
+            "SETTINGS" => 3.0,
+            _ => 0.0,
+        };
+        self.dock_tab_spring.set_target(target_tab);
+
+        let target_mode = match self.state.selected_scan_mode.as_str() {
+            "FULL" => 1.0,
+            "APPS" => 2.0,
+            "CUSTOM" => 3.0,
+            _ => 0.0,
+        };
+        self.mode_chip_spring.set_target(target_mode);
+
+        let target_subtab = match self.state.activity_tab.as_str() {
+            "HISTORY" => 1.0,
+            "QUARANTINE" => 2.0,
+            _ => 0.0,
+        };
+        self.activity_subtab_spring.set_target(target_subtab);
+
+        let target_theme = match self.state.theme_mode.as_str() {
+            "DARK" => 1.0,
+            "LIGHT" => 2.0,
+            _ => 0.0,
+        };
+        self.theme_tab_spring.set_target(target_theme);
 
         let dark = self.state.is_dark;
         if !self.styles_configured || self.last_dark != dark {
@@ -418,27 +472,64 @@ impl AegisEguiApp {
 
         ui.add_space(14.0);
 
-        // Scan mode glass chips
+        // Sliding glass pill between scan mode buttons (ziuus/liquid-glass spring physics)
         let modes = [
             ("QUICK", "Quick"),
             ("FULL", "Full"),
             ("APPS", "Apps"),
             ("CUSTOM", "Folder"),
         ];
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let w = ((ui.available_width() - 24.0) / 4.0).max(60.0);
-            for (code, label) in modes {
-                let selected = self.state.selected_scan_mode == code;
-                let clicked = self.glass_chip_button(ui, clip, pal, label, w, 46.0, selected, pal.accent);
-                if clicked {
-                    if code == "CUSTOM" {
-                        self.actions.push(UiAction::PickCustomFolder);
-                    } else {
-                        self.actions.push(UiAction::SelectScanMode { mode: code.into() });
+        let total_w = ui.available_width();
+        let track_h = 46.0;
+        let (track_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, track_h), Sense::hover());
+
+        let track_glass = GlassPanelDesc::card(track_rect, clip, pal.dark)
+            .radius(track_h * 0.5)
+            .tinted(Color32::from_rgb(18, 18, 22), if pal.dark { 0.40 } else { 0.20 });
+        self.push_glass(track_glass);
+
+        let chip_w = (total_w - 8.0) / modes.len() as f32;
+        let slide_mode_idx = self.mode_chip_spring.value.clamp(0.0, 3.0);
+        let pill_x = track_rect.min.x + 4.0 + slide_mode_idx * chip_w;
+        let sliding_pill_rect = Rect::from_min_size(
+            Pos2::new(pill_x, track_rect.min.y + 4.0),
+            Vec2::new(chip_w, track_h - 8.0),
+        );
+        let mut sliding_pill = GlassPanelDesc::card(sliding_pill_rect, clip, pal.dark)
+            .radius((track_h - 8.0) * 0.5)
+            .tinted(pal.accent, if pal.dark { 0.38 } else { 0.30 });
+        sliding_pill.blur = 10.0;
+        sliding_pill.dispersion = 0.65;
+        sliding_pill.refraction = 20.0;
+        sliding_pill.rim = 0.95;
+        self.push_glass(sliding_pill);
+
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(track_rect), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (idx, (code, label)) in modes.iter().enumerate() {
+                    let cell_rect = Rect::from_min_size(
+                        Pos2::new(track_rect.min.x + 4.0 + idx as f32 * chip_w, track_rect.min.y),
+                        Vec2::new(chip_w, track_h),
+                    );
+                    let resp = ui.allocate_rect(cell_rect, Sense::click());
+                    let is_active = (self.mode_chip_spring.target - idx as f32).abs() < 0.1;
+                    ui.painter().text(
+                        cell_rect.center(),
+                        Align2::CENTER_CENTER,
+                        *label,
+                        FontId::proportional(if is_active { 13.0 } else { 12.0 }),
+                        if is_active { pal.text } else { pal.muted },
+                    );
+                    if resp.clicked() {
+                        if *code == "CUSTOM" {
+                            self.actions.push(UiAction::PickCustomFolder);
+                        } else {
+                            self.actions.push(UiAction::SelectScanMode { mode: (*code).into() });
+                        }
                     }
                 }
-            }
+            });
         });
 
         ui.add_space(14.0);
@@ -680,15 +771,59 @@ impl AegisEguiApp {
             ("HISTORY", "History".into()),
             ("QUARANTINE", format!("Vault ({})", self.state.quarantine.len())),
         ];
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let w = ((ui.available_width() - 16.0) / 3.0).max(80.0);
-            for (code, label) in tabs {
-                let selected = self.state.activity_tab == code;
-                if self.glass_chip_button(ui, clip, pal, &label, w, 46.0, selected, pal.accent) {
-                    self.actions.push(UiAction::OpenActivityTab { tab: code.into() });
+        let target_tab = match self.state.activity_tab.as_str() {
+            "HISTORY" => 1.0,
+            "QUARANTINE" => 2.0,
+            _ => 0.0,
+        };
+        self.activity_subtab_spring.set_target(target_tab);
+
+        let track_h = 44.0;
+        let track_w = ui.available_width();
+        let (track_rect, _) = ui.allocate_exact_size(Vec2::new(track_w, track_h), Sense::hover());
+        self.push_glass(
+            GlassPanelDesc::card(track_rect, clip, pal.dark)
+                .radius(track_h * 0.5)
+                .tinted(Color32::from_rgb(10, 10, 12), 0.70),
+        );
+
+        let tab_w = (track_rect.width() - 8.0) / 3.0;
+        let slide_idx = self.activity_subtab_spring.value.clamp(0.0, 2.0);
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(track_rect.min.x + 4.0 + slide_idx * tab_w, track_rect.min.y + 4.0),
+            Vec2::new(tab_w, track_h - 8.0),
+        );
+        let mut pill = GlassPanelDesc::card(pill_rect, clip, pal.dark)
+            .radius((track_h - 8.0) * 0.5)
+            .tinted(pal.accent, if pal.dark { 0.38 } else { 0.30 });
+        pill.blur = 12.0;
+        pill.dispersion = 0.65;
+        pill.refraction = 20.0;
+        pill.rim = 0.95;
+        self.push_glass(pill);
+
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(track_rect), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (idx, (code, label)) in tabs.iter().enumerate() {
+                    let cell_rect = Rect::from_min_size(
+                        Pos2::new(track_rect.min.x + 4.0 + idx as f32 * tab_w, track_rect.min.y),
+                        Vec2::new(tab_w, track_h),
+                    );
+                    let resp = ui.allocate_rect(cell_rect, Sense::click());
+                    let is_active = (self.activity_subtab_spring.target - idx as f32).abs() < 0.1;
+                    ui.painter().text(
+                        cell_rect.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(if is_active { 12.5 } else { 11.5 }),
+                        if is_active { pal.text } else { pal.muted },
+                    );
+                    if resp.clicked() {
+                        self.actions.push(UiAction::OpenActivityTab { tab: (*code).into() });
+                    }
                 }
-            }
+            });
         });
         ui.add_space(14.0);
 
@@ -1161,6 +1296,22 @@ impl AegisEguiApp {
         ];
         let tab_w = dock_rect.width() / items.len() as f32;
 
+        // Sliding liquid glass indicator using ziuus/liquid-glass spring physics
+        let slide_tab_idx = self.dock_tab_spring.value.clamp(0.0, 3.0);
+        let pill_x = dock_rect.min.x + slide_tab_idx * tab_w;
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(pill_x + 6.0, dock_rect.min.y + 7.0),
+            Vec2::new(tab_w - 12.0, dock_h - 14.0),
+        );
+        let mut pill = GlassPanelDesc::card(pill_rect, screen_rect, pal.dark)
+            .radius(pill_rect.height() * 0.5)
+            .tinted(pal.accent, if pal.dark { 0.36 } else { 0.28 });
+        pill.blur = 10.0;
+        pill.dispersion = 0.75;
+        pill.refraction = 20.0;
+        pill.rim = 0.95;
+        self.push_glass(pill);
+
         egui::Area::new(egui::Id::unique("aegis_bottom_dock"))
             .fixed_pos(dock_rect.min)
             .order(egui::Order::Foreground)
@@ -1170,28 +1321,18 @@ impl AegisEguiApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     for (idx, (code, label)) in items.iter().enumerate() {
-                        let selected = self.state.destination == *code;
+                        let is_active = (self.dock_tab_spring.target - idx as f32).abs() < 0.1;
                         let cell_rect = Rect::from_min_size(
                             Pos2::new(dock_rect.min.x + idx as f32 * tab_w, dock_rect.min.y),
                             Vec2::new(tab_w, dock_h),
                         );
-                        if selected {
-                            let pill_rect = cell_rect.shrink2(Vec2::new(8.0, 9.0));
-                            let mut pill = GlassPanelDesc::card(pill_rect, screen_rect, pal.dark)
-                                .radius(pill_rect.height() * 0.5)
-                                .tinted(pal.accent, if pal.dark { 0.34 } else { 0.28 });
-                            pill.blur = 8.0;
-                            pill.dispersion = 0.72;
-                            pill.refraction = 18.0;
-                            self.push_glass(pill);
-                        }
 
                         let resp = ui.allocate_rect(cell_rect, Sense::click());
-                        let fg = if selected { pal.text } else { pal.muted };
-                        let dot_color = if selected { pal.accent } else { pal.muted.gamma_multiply(0.55) };
+                        let fg = if is_active { pal.text } else { pal.muted };
+                        let dot_color = if is_active { pal.accent } else { pal.muted.gamma_multiply(0.55) };
                         let painter = ui.painter();
                         let icon_pos = Pos2::new(cell_rect.center().x, cell_rect.min.y + 24.0);
-                        draw_nav_icon(painter, *code, icon_pos, dot_color, selected);
+                        draw_nav_icon(painter, *code, icon_pos, dot_color, is_active);
                         if *code == "ACTIVITY" && !self.state.threats.is_empty() {
                             let badge_pos = icon_pos + Vec2::new(14.0, -9.0);
                             painter.circle_filled(badge_pos, 8.5, pal.threat);

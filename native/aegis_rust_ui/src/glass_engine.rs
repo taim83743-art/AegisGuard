@@ -31,6 +31,62 @@ impl SpringParams {
     pub fn smooth() -> Self {
         Self { stiffness: 180.0, damping: 20.0, mass: 1.0 }
     }
+    pub fn bouncy() -> Self {
+        Self { stiffness: 220.0, damping: 12.0, mass: 1.0 }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GlassTransition {
+    pub blur_radius: Spring,
+    pub opacity: Spring,
+    pub scale: Spring,
+}
+
+impl GlassTransition {
+    pub fn new() -> Self {
+        Self {
+            blur_radius: Spring::with_params(16.0, SpringParams::smooth()),
+            opacity: Spring::with_params(1.0, SpringParams::smooth()),
+            scale: Spring::with_params(1.0, SpringParams::bouncy()),
+        }
+    }
+
+    pub fn hover_in(&mut self, base_blur: f32) {
+        self.blur_radius.set_target(base_blur * 0.9);
+        self.opacity.set_target(0.95);
+        self.scale.set_target(1.02);
+    }
+
+    pub fn hover_out(&mut self, base_blur: f32) {
+        self.blur_radius.set_target(base_blur);
+        self.opacity.set_target(1.0);
+        self.scale.set_target(1.0);
+    }
+
+    pub fn press(&mut self, base_blur: f32) {
+        self.blur_radius.set_target(base_blur * 1.15);
+        self.opacity.set_target(0.85);
+        self.scale.set_target(0.95);
+    }
+
+    pub fn release(&mut self, base_blur: f32) {
+        self.blur_radius.set_target(base_blur);
+        self.opacity.set_target(1.0);
+        self.scale.set_target(1.0);
+    }
+
+    pub fn update(&mut self, dt: f32) {
+        self.blur_radius.update(dt);
+        self.opacity.update(dt);
+        self.scale.update(dt);
+    }
+}
+
+impl Default for GlassTransition {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Debug, Clone)]
