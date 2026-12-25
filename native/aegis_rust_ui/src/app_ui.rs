@@ -433,7 +433,7 @@ impl AegisEguiApp {
             Pos2::new(hero_rect.min.x + 16.0, hero_rect.min.y + 148.0),
             Pos2::new(hero_rect.max.x - 16.0, hero_rect.max.y - 12.0),
         );
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(text_area), |ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(text_area), |ui| {
             ui.with_layout(Layout::top_down(Align::Center), |ui| {
                 ui.label(RichText::new(title).size(23.0).strong().color(pal.text));
                 ui.add_space(4.0);
@@ -598,7 +598,7 @@ impl AegisEguiApp {
             let w = ((ui.available_width() - 10.0) / 2.0).max(100.0);
             let r1 = ui.allocate_exact_size(Vec2::new(w, 84.0), Sense::click());
             self.push_glass(GlassPanelDesc::card(r1.0, clip, pal.dark).radius(22.0));
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r1.0.shrink(14.0)), |ui| {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r1.0.shrink(14.0)), |ui| {
                 ui.label(RichText::new("ACTIVE THREATS").size(10.5).color(pal.muted));
                 ui.add_space(4.0);
                 ui.label(
@@ -615,7 +615,7 @@ impl AegisEguiApp {
             ui.add_space(10.0);
             let r2 = ui.allocate_exact_size(Vec2::new(w, 84.0), Sense::click());
             self.push_glass(GlassPanelDesc::card(r2.0, clip, pal.dark).radius(22.0));
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r2.0.shrink(14.0)), |ui| {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r2.0.shrink(14.0)), |ui| {
                 ui.label(RichText::new("QUARANTINED").size(10.5).color(pal.muted));
                 ui.add_space(4.0);
                 ui.label(
@@ -647,7 +647,7 @@ impl AegisEguiApp {
             .tinted(pal.info, if pal.dark { 0.22 } else { 0.16 });
         self.push_glass(glass);
 
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(card_rect.shrink(22.0)), |ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect.shrink(22.0)), |ui| {
             ui.with_layout(Layout::top_down(Align::Center), |ui| {
                 ui.add_space(14.0);
                 ui.label(
