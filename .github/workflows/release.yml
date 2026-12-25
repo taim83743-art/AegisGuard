@@ -290,10 +290,10 @@ jobs:
             dist/*.apk
             dist/*.sha256
           body: |
-            Automated Android Release APK for **AegisGuard** (Rust `egui 0.38` + `heonny/egui-glass` + custom Android `wgpu 30` Liquid Glass WGSL shaders inspired by `MasterKPG/rust-glass` v0.4.0, VirusTotal YARA-X v1.25.0 native engine for `arm64-v8a` & `x86_64`).
+            Automated Android Release APK for **AegisGuard** (Rust `egui 0.38` + `ziuus/liquid-glass` v0.1.0 real-time moving wave optics WGSL shaders + pure black OLED theme, VirusTotal YARA-X v1.25.0 native engine for `arm64-v8a` & `x86_64`).
 
             ### What's New & Improvements in v1.4.0
-            - **Native Rust UI with `egui 0.38` & Liquid Glass Shaders:** Adds a native Rust `wgpu 30` renderer (`libaegis_ui.so`) implementing refractive Liquid Glass optics, 9-tap tent-filter mip blur, RGB chromatic dispersion, specular rim lighting, and touch glow in custom Android WGSL shaders inspired by `MasterKPG/rust-glass` v0.4.0 (with an automatic Compose fallback when `libaegis_ui.so` is absent).
+            - **Native Rust UI with `ziuus/liquid-glass` v0.1.0 Real-Time Moving Optics & Pure Black Theme:** Integrated real-time moving fluid wave displacement optics from `ziuus/liquid-glass` v0.1.0 and a sophisticated pure black OLED background theme with muted monochrome styling (with automatic Compose fallback).
             - **Dual Bundled YARA-X Rulesets (5,094 rules):** Keeps both `custom_rules.yar` (YARA-Forge Core, 5,088 rules) and `eicar_and_mobile.yar` (6 additional YARA-X rules including `EICAR_Virus_Test_Sample` for `eicar.txt` / `X5O!P%@AP[4\PZX54(P^)7CC)7}H+H*`).
             - **Complete Background Services Preserved:** Android host retains real-time download monitoring, ransomware canary honeypot, foreground scan service, Shizuku/Root remediation, Room/DataStore persistence, SAF folder picking, and auto All Files Access prompt on entry.
             - **Signing Mode:** `${{ steps.signing.outputs.signing_label }}`

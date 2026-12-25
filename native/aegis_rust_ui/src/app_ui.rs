@@ -50,13 +50,13 @@ impl Palette {
         if dark {
             Self {
                 dark,
-                text: Color32::from_rgb(240, 246, 252),
-                muted: Color32::from_rgb(168, 186, 204),
-                safe: Color32::from_rgb(62, 224, 165),
-                warning: Color32::from_rgb(255, 198, 92),
-                threat: Color32::from_rgb(255, 102, 118),
-                info: Color32::from_rgb(98, 190, 255),
-                accent: Color32::from_rgb(56, 210, 172),
+                text: Color32::from_rgb(245, 245, 247),
+                muted: Color32::from_rgb(140, 140, 145),
+                safe: Color32::from_rgb(100, 190, 130),
+                warning: Color32::from_rgb(210, 150, 60),
+                threat: Color32::from_rgb(210, 70, 70),
+                info: Color32::from_rgb(100, 150, 210),
+                accent: Color32::from_rgb(180, 180, 185),
             }
         } else {
             Self {
@@ -76,45 +76,16 @@ impl Palette {
 impl AegisEguiApp {
     pub fn backdrop_theme(&self) -> BackdropTheme {
         let dark = self.state.is_dark;
-        let has_threats = !self.state.threats.is_empty();
-        let scanning = self.state.scan_progress.active;
-        let warning = !self.state.db_status.is_ready;
 
         if dark {
-            if has_threats {
-                BackdropTheme {
-                    dark: true,
-                    accent: [0.88, 0.16, 0.28],
-                    secondary: [0.46, 0.10, 0.42],
-                    base_top: [0.06, 0.03, 0.07],
-                    base_bot: [0.04, 0.02, 0.05],
-                }
-            } else if scanning {
-                BackdropTheme {
-                    dark: true,
-                    accent: [0.12, 0.62, 0.96],
-                    secondary: [0.08, 0.84, 0.68],
-                    base_top: [0.02, 0.07, 0.14],
-                    base_bot: [0.02, 0.04, 0.09],
-                }
-            } else if warning {
-                BackdropTheme {
-                    dark: true,
-                    accent: [0.94, 0.60, 0.12],
-                    secondary: [0.76, 0.30, 0.16],
-                    base_top: [0.08, 0.06, 0.03],
-                    base_bot: [0.04, 0.03, 0.02],
-                }
-            } else {
-                BackdropTheme {
-                    dark: true,
-                    accent: [0.08, 0.78, 0.56],
-                    secondary: [0.12, 0.48, 0.92],
-                    base_top: [0.03, 0.07, 0.12],
-                    base_bot: [0.02, 0.05, 0.08],
-                }
+            BackdropTheme {
+                dark: true,
+                accent: [0.12, 0.12, 0.15],
+                secondary: [0.06, 0.06, 0.08],
+                base_top: [0.0, 0.0, 0.0],
+                base_bot: [0.0, 0.0, 0.0],
             }
-        } else if has_threats {
+        } else {
             BackdropTheme {
                 dark: false,
                 accent: [0.96, 0.42, 0.50],

@@ -36,7 +36,7 @@ struct VsOut {
 
 @vertex
 fn vs_glass(@builtin(vertex_index) vid: u32) -> VsOut {
-    let margin = panel.depth.y + abs(panel.depth.z) + 10.0;
+    let margin = panel.depth.y + abs(panel.depth.z) + 12.0;
     let x0 = panel.bounds.x - margin;
     let y0 = panel.bounds.y - margin;
     let x1 = panel.bounds.z + margin;
@@ -60,26 +60,42 @@ fn vs_glass(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
-fn sdf_squircle(p: vec2<f32>, half_ext: vec2<f32>, radius: f32, power: f32) -> f32 {
-    let r = clamp(radius, 1.0, min(half_ext.x, half_ext.y));
-    let q = abs(p) - (half_ext - vec2<f32>(r));
-    let outside = max(q, vec2<f32>(0.0));
-    let n = clamp(power, 2.0, 5.0);
-    let safe_out = max(outside, vec2<f32>(0.0001));
-    let corner = pow(pow(safe_out.x, n) + pow(safe_out.y, n), 1.0 / n);
-    let inside = min(max(q.x, q.y), 0.0);
-    return corner + inside - r;
+// Rounded-rect Signed Distance Field from ziuus/liquid-glass v0.1.0
+fn rr_sdf(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - b + vec2<f32>(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - r;
 }
 
-fn sample_backdrop(uv: vec2<f32>, lod: f32) -> vec3<f32> {
-    let clamped = clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999));
-    return textureSampleLevel(backdrop_tex, backdrop_samp, clamped, lod).rgb;
+// Apple CoreAnimation-grade 16-tap Poisson Blur (ziuus/liquid-glass v0.1.0)
+fn sample_poisson_blur(uv: vec2<f32>, radius: f32) -> vec3<f32> {
+    if (radius <= 0.5) {
+        return textureSampleLevel(backdrop_tex, backdrop_samp, clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb;
+    }
+    let tex_dim = max(globals.tex_size, vec2<f32>(1.0));
+    let rad_uv = radius / tex_dim;
+    let golden_angle = 2.39996323;
+
+    var col = textureSampleLevel(backdrop_tex, backdrop_samp, clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb * 0.18;
+    var total_w = 0.18;
+
+    for (var i = 0.0; i < 16.0; i += 1.0) {
+        let t = (i + 0.5) / 16.0;
+        let r = sqrt(t);
+        let theta = i * golden_angle + globals.time * 0.15; // Real-time moving Poisson rotation
+        let offset = vec2<f32>(r * cos(theta), r * sin(theta)) * rad_uv;
+        let sample_uv = clamp(uv + offset, vec2<f32>(0.001), vec2<f32>(0.999));
+        let s = textureSampleLevel(backdrop_tex, backdrop_samp, sample_uv, 0.0).rgb;
+        let w = exp(-r * r * 2.2);
+        col += s * w;
+        total_w += w;
+    }
+
+    return col / total_w;
 }
 
 @fragment
 fn fs_glass(in: VsOut) -> @location(0) vec4<f32> {
     let px = in.px;
-    // Scroll viewport clip mask.
     if (px.x < panel.clip.x || px.y < panel.clip.y || px.x > panel.clip.z || px.y > panel.clip.w) {
         return vec4<f32>(0.0);
     }
@@ -87,86 +103,80 @@ fn fs_glass(in: VsOut) -> @location(0) vec4<f32> {
     let center = 0.5 * (panel.bounds.xy + panel.bounds.zw);
     let half_ext = max(0.5 * (panel.bounds.zw - panel.bounds.xy), vec2<f32>(1.0));
     let radius = panel.shape.x;
-    let power = panel.shape.y;
-    let is_dark = panel.shape.z;
     let opacity = panel.shape.w;
 
     let local = px - center;
-    let dist = sdf_squircle(local, half_ext, radius, power);
+    let dist = rr_sdf(local, half_ext, radius);
 
-    // Soft drop shadow beneath the glass element.
-    let shadow_dist = sdf_squircle(local - vec2<f32>(0.0, panel.depth.z), half_ext, radius, power);
+    let shadow_dist = rr_sdf(local - vec2<f32>(0.0, panel.depth.z), half_ext, radius);
     let shadow_blur = max(panel.depth.y, 1.0);
     let shadow_alpha = (1.0 - smoothstep(-shadow_blur * 0.15, shadow_blur, shadow_dist))
         * panel.depth.x * opacity * smoothstep(-1.0, 2.5, dist);
 
-    // Antialiased glass body coverage.
     let cov = 1.0 - smoothstep(-0.75, 0.75, dist);
     if (cov <= 0.001 && shadow_alpha <= 0.001) {
         return vec4<f32>(0.0);
     }
 
-    // Analytic SDF normal for lensing & specular rim highlights.
+    // Authentic physical planar glass meniscus normal gradient (ziuus/liquid-glass v0.1.0)
     let eps = max(1.0, globals.ppp * 0.5);
-    let nx = sdf_squircle(local + vec2<f32>(eps, 0.0), half_ext, radius, power)
-           - sdf_squircle(local - vec2<f32>(eps, 0.0), half_ext, radius, power);
-    let ny = sdf_squircle(local + vec2<f32>(0.0, eps), half_ext, radius, power)
-           - sdf_squircle(local - vec2<f32>(0.0, eps), half_ext, radius, power);
+    let nx = rr_sdf(local + vec2<f32>(eps, 0.0), half_ext, radius)
+           - rr_sdf(local - vec2<f32>(eps, 0.0), half_ext, radius);
+    let ny = rr_sdf(local + vec2<f32>(0.0, eps), half_ext, radius)
+           - rr_sdf(local - vec2<f32>(0.0, eps), half_ext, radius);
     let n_len = max(length(vec2<f32>(nx, ny)), 0.0001);
     let normal = vec2<f32>(nx, ny) / n_len;
 
-    // Edge proximity band controlling refraction bevel depth.
+    // Real-time moving fluid wave displacement (ziuus/liquid-glass v0.1.0 physics kinetics)
+    let wave = vec2<f32>(
+        sin(globals.time * 2.2 + local.x * 0.03),
+        cos(globals.time * 1.8 + local.y * 0.03)
+    ) * 0.06;
+    let moving_normal = normalize(normal + wave);
+
     let thickness = max(panel.optics.y, 1.0);
     let edge_t = 1.0 - clamp(-dist / thickness, 0.0, 1.0);
     let lens = edge_t * edge_t * (3.0 - 2.0 * edge_t);
 
     let safe_tex = max(globals.tex_size, vec2<f32>(1.0));
     let uv = px / safe_tex;
-    let refr_uv = (normal * panel.optics.x * lens) / safe_tex;
-    let disp_uv = (normal * panel.optics.z * 6.0 * globals.ppp * lens) / safe_tex;
+    let refr_uv = (moving_normal * panel.optics.x * lens) / safe_tex;
+    let disp_uv = (moving_normal * panel.optics.z * 8.0 * globals.ppp * lens) / safe_tex;
 
-    // Mip level derived from requested blur radius.
-    let lod = clamp(log2(max(panel.optics.w * 0.35, 1.0)), 0.0, 5.0);
+    let blur_rad = panel.optics.w;
 
-    // Chromatic RGB dispersion sampling across the blurred mip chain.
-    let r = sample_backdrop(uv - refr_uv - disp_uv, lod).r;
-    let g = sample_backdrop(uv - refr_uv, lod).g;
-    let b = sample_backdrop(uv - refr_uv + disp_uv, lod).b;
-    var refracted = vec3<f32>(r, g, b);
+    // Sample background with ziuus/liquid-glass 16-tap Poisson blur and Cauchy chromatic dispersion
+    let r_col = sample_poisson_blur(uv - refr_uv - disp_uv, blur_rad).r;
+    let g_col = sample_poisson_blur(uv - refr_uv, blur_rad).g;
+    let b_col = sample_poisson_blur(uv - refr_uv + disp_uv, blur_rad).b;
+    var refracted = vec3<f32>(r_col, g_col, b_col);
 
-    // Frost saturation/brightness adjustment and surface tint.
     refracted = clamp(refracted + vec3<f32>(panel.depth.w), vec3<f32>(0.0), vec3<f32>(1.0));
-    let tint_a = clamp(panel.tint.a, 0.0, 0.92);
+    let tint_a = clamp(panel.tint.a, 0.0, 0.95);
     var glass_rgb = mix(refracted, panel.tint.rgb, tint_a);
 
-    // Inner ambient top-edge glow and soft bottom inner shadow.
     let light_dir = normalize(globals.light);
-    let ndotl = clamp(dot(normal, light_dir) * 0.5 + 0.5, 0.0, 1.0);
+    let ndotl = clamp(dot(moving_normal, light_dir) * 0.5 + 0.5, 0.0, 1.0);
     let inner_band = smoothstep(thickness * 1.1, 0.0, -dist);
-    glass_rgb = glass_rgb + vec3<f32>(1.0) * inner_band * ndotl * panel.lighting.z * mix(0.28, 0.16, is_dark);
+    glass_rgb = glass_rgb + vec3<f32>(1.0) * inner_band * ndotl * panel.lighting.z * 0.14;
 
-    let bottom_factor = clamp(dot(normal, -light_dir) * 0.5 + 0.5, 0.0, 1.0);
+    let bottom_factor = clamp(dot(moving_normal, -light_dir) * 0.5 + 0.5, 0.0, 1.0);
     let inner_shade = inner_band * bottom_factor * panel.lighting.w;
-    glass_rgb = glass_rgb * (1.0 - inner_shade * mix(0.18, 0.34, is_dark));
+    glass_rgb = glass_rgb * (1.0 - inner_shade * 0.28);
 
-    // Specular rim border with subtle chromatic glint.
     let rim_w = max(panel.lighting.y, 1.0);
     let rim_mask = smoothstep(-rim_w * 1.4, -rim_w * 0.2, dist) * (1.0 - smoothstep(-0.35, 0.75, dist));
-    let rim_light = pow(clamp(abs(dot(normal, light_dir)), 0.0001, 1.0), 1.4) * 0.75 + 0.25;
-    let rim_color = mix(vec3<f32>(0.90, 0.96, 1.0), vec3<f32>(1.0, 0.98, 0.96), ndotl);
-    glass_rgb = glass_rgb + rim_color * rim_mask * rim_light * panel.lighting.x * mix(0.85, 0.62, is_dark);
+    let rim_light = pow(clamp(abs(dot(moving_normal, light_dir)), 0.0001, 1.0), 1.4) * 0.75 + 0.25;
+    let rim_color = vec3<f32>(0.88, 0.92, 0.98);
+    glass_rgb = glass_rgb + rim_color * rim_mask * rim_light * panel.lighting.x * 0.55;
 
-    // Interactive touch glow ripple.
     if (panel.glow.z > 0.005) {
         let touch_d = length(px - panel.glow.xy) / max(panel.glow.w, 1.0);
         let touch_falloff = exp(-touch_d * touch_d * 2.4) * panel.glow.z;
-        glass_rgb = glass_rgb + vec3<f32>(0.92, 0.98, 1.0) * touch_falloff * mix(0.22, 0.30, is_dark);
+        glass_rgb = glass_rgb + vec3<f32>(0.92, 0.96, 1.0) * touch_falloff * 0.28;
     }
 
-    // Premultiplied composite of shadow behind glass body.
-    let body_a = cov * opacity;
-    let sh_rgb = vec3<f32>(0.01, 0.02, 0.04) * shadow_alpha;
-    let out_rgb = glass_rgb * body_a + sh_rgb * (1.0 - body_a);
-    let out_a = body_a + shadow_alpha * (1.0 - body_a);
-    return vec4<f32>(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(out_a, 0.0, 1.0));
+    let alpha = cov * opacity;
+    let final_rgb = mix(vec3<f32>(0.0), glass_rgb, alpha) + vec3<f32>(0.0, 0.0, 0.0) * shadow_alpha;
+    return vec4<f32>(final_rgb, alpha + shadow_alpha * 0.5);
 }
