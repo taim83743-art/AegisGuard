@@ -14,11 +14,16 @@ use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 
+#[cfg(target_os = "android")]
+pub type NativeWindowPtr = *mut ndk_sys::ANativeWindow;
+#[cfg(not(target_os = "android"))]
+pub type NativeWindowPtr = *mut std::ffi::c_void;
+
 pub struct EngineState {
     egui_ctx: egui::Context,
     app: AegisEguiApp,
     renderer: Option<GlassRenderer>,
-    native_window: *mut ndk_sys::ANativeWindow,
+    native_window: NativeWindowPtr,
     pending_events: Vec<Event>,
     pending_actions: VecDeque<String>,
     width_px: u32,
@@ -55,7 +60,7 @@ impl EngineState {
 
     fn set_surface(
         &mut self,
-        window: *mut ndk_sys::ANativeWindow,
+        window: NativeWindowPtr,
         width: u32,
         height: u32,
         density: f32,
@@ -66,7 +71,7 @@ impl EngineState {
         self.height_px = height.max(64);
         self.density = density.max(1.0);
         if !window.is_null() {
-            match unsafe { GlassRenderer::new(window, self.width_px, self.height_px) } {
+            match unsafe { GlassRenderer::new(window as *mut std::ffi::c_void, self.width_px, self.height_px) } {
                 Ok(r) => {
                     self.renderer = Some(r);
                     log::info!(
@@ -256,7 +261,7 @@ pub extern "system" fn Java_com_example_ui_RustUiBridge_nativeSetSurface(
         unsafe { ndk_sys::ANativeWindow_fromSurface(env.get_raw(), surface.as_raw()) }
     };
     #[cfg(not(target_os = "android"))]
-    let win: *mut ndk_sys::ANativeWindow = {
+    let win: NativeWindowPtr = {
         let _ = (env, surface);
         std::ptr::null_mut()
     };

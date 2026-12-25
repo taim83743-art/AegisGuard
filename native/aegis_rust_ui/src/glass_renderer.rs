@@ -158,7 +158,7 @@ pub struct GlassRenderer {
 
 impl GlassRenderer {
     pub unsafe fn new(
-        window: *mut ndk_sys::ANativeWindow,
+        window: *mut std::ffi::c_void,
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
@@ -171,7 +171,7 @@ impl GlassRenderer {
         });
 
         let raw_window = raw_window_handle::AndroidNdkWindowHandle::new(
-            std::ptr::NonNull::new(window as *mut std::ffi::c_void)
+            std::ptr::NonNull::new(window)
                 .ok_or_else(|| "ANativeWindow pointer is null".to_string())?,
         );
         let raw_display = raw_window_handle::AndroidDisplayHandle::new();
@@ -752,7 +752,7 @@ impl GlassRenderer {
                     .update_texture(&self.device, &self.queue, *id, delta);
             }
         }
-        self.egui_renderer.update_buffers(
+        let user_cmds = self.egui_renderer.update_buffers(
             &self.device,
             &self.queue,
             &mut encoder,
@@ -783,7 +783,8 @@ impl GlassRenderer {
             self.egui_renderer.free_texture(id);
         }
 
-        self.queue.submit(Some(encoder.finish()));
+        self.queue
+            .submit(user_cmds.into_iter().chain(std::iter::once(encoder.finish())));
         self.queue.present(frame);
         Ok(())
     }
