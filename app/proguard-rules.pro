@@ -19,3 +19,8 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+-keep class com.example.ui.RustUiBridge { *; }
+-keep class com.example.ui.RustUiBridge$** { *; }
+-keep class com.example.engine.YaraXNativeBridge { *; }
+-keep class com.example.engine.YaraXNativeBridge$** { *; }

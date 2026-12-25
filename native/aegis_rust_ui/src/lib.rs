@@ -208,6 +208,9 @@ impl EngineState {
             ) {
                 log::error!("Liquid Glass render error: {e}");
             }
+        } else {
+            let mut full_output = full_output;
+            full_output.textures_delta.clear();
         }
 
         true
@@ -258,7 +261,9 @@ pub extern "system" fn Java_com_example_ui_RustUiBridge_nativeSetSurface(
     let win = if surface.is_null() {
         std::ptr::null_mut()
     } else {
-        unsafe { ndk_sys::ANativeWindow_fromSurface(env.get_raw(), surface.as_raw()) }
+        unsafe {
+            ndk_sys::ANativeWindow_fromSurface(env.get_raw().cast(), surface.as_raw().cast())
+        }
     };
     #[cfg(not(target_os = "android"))]
     let win: NativeWindowPtr = {
@@ -416,9 +421,10 @@ mod tests {
                 screen_rect: Some(screen),
                 ..Default::default()
             };
-            let _ = ctx.run_ui(raw, |ui| {
+            let mut out = ctx.run_ui(raw, |ui| {
                 app.build_frame(ui.ctx(), screen, 0.016);
             });
+            out.textures_delta.clear();
             assert!(
                 !app.panels.is_empty(),
                 "Expected Liquid Glass panels on tab {dest}"

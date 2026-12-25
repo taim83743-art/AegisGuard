@@ -564,7 +564,7 @@ impl GlassRenderer {
         theme: BackdropTheme,
         panels: &[GlassPanelDesc],
         egui_ctx: &egui::Context,
-        full_output: egui::FullOutput,
+        mut full_output: egui::FullOutput,
     ) -> Result<(), String> {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) => f,
@@ -572,10 +572,30 @@ impl GlassRenderer {
             wgpu::CurrentSurfaceTexture::Timeout
             | wgpu::CurrentSurfaceTexture::Occluded
             | wgpu::CurrentSurfaceTexture::Validation => {
+                for (id, deltas) in &full_output.textures_delta.set {
+                    for delta in deltas {
+                        self.egui_renderer
+                            .update_texture(&self.device, &self.queue, *id, delta);
+                    }
+                }
+                for id in &full_output.textures_delta.free {
+                    self.egui_renderer.free_texture(id);
+                }
+                full_output.textures_delta.clear();
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
+                for (id, deltas) in &full_output.textures_delta.set {
+                    for delta in deltas {
+                        self.egui_renderer
+                            .update_texture(&self.device, &self.queue, *id, delta);
+                    }
+                }
+                for id in &full_output.textures_delta.free {
+                    self.egui_renderer.free_texture(id);
+                }
+                full_output.textures_delta.clear();
                 return Ok(());
             }
         };
@@ -782,6 +802,7 @@ impl GlassRenderer {
         for id in &full_output.textures_delta.free {
             self.egui_renderer.free_texture(id);
         }
+        full_output.textures_delta.clear();
 
         self.queue
             .submit(user_cmds.into_iter().chain(std::iter::once(encoder.finish())));

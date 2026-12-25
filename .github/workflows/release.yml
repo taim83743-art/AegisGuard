@@ -73,21 +73,29 @@ jobs:
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
           if [ -x "$SDKMANAGER" ]; then
-            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            (set +o pipefail; yes | "$SDKMANAGER" --licenses >/dev/null 2>&1) || true
             PACKAGES=()
             [ -d "$SDK_ROOT/platforms/android-37.0" ] || [ -d "$SDK_ROOT/platforms/android-37" ] || PACKAGES+=("platforms;android-37.0")
             [ -d "$SDK_ROOT/build-tools/37.0.0" ] || PACKAGES+=("build-tools;37.0.0")
-            if [ ! -d "$SDK_ROOT/ndk/27.2.12479018" ] && [ -z "$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -n 1)" ]; then
-              PACKAGES+=("ndk;27.2.12479018")
-            fi
             if [ "${#PACKAGES[@]}" -gt 0 ]; then
               echo "Installing Android SDK packages: ${PACKAGES[*]}"
-              "$SDKMANAGER" "${PACKAGES[@]}" "platform-tools" || "$SDKMANAGER" "platforms;android-37" "build-tools;37.0.0" "ndk;27.2.12479018" "platform-tools" || true
+              (set +o pipefail; yes | "$SDKMANAGER" "${PACKAGES[@]}" "platform-tools") || (set +o pipefail; yes | "$SDKMANAGER" "platforms;android-37" "build-tools;37.0.0" "platform-tools") || true
             fi
           fi
-          NDK_DIR="$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
+          NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR="$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            if [ -x "$SDKMANAGER" ]; then
+              echo "Installing Android NDK 27.2.12479018..."
+              (set +o pipefail; yes | "$SDKMANAGER" "ndk;27.2.12479018")
+              NDK_DIR="$SDK_ROOT/ndk/27.2.12479018"
+            fi
+          fi
           test -n "$NDK_DIR" && test -d "$NDK_DIR"
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
           echo "Using Android NDK: $NDK_DIR"
 
       - name: Test & compile Rust egui + Liquid Glass UI (libaegis_ui.so)
@@ -95,6 +103,8 @@ jobs:
         run: |
           set -euo pipefail
           rustc --version
+          cargo ndk --version
+          rustup target list --installed
           cargo test --lib --manifest-path native/aegis_rust_ui/Cargo.toml -- --nocapture
           mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/x86_64
           CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
@@ -171,6 +181,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
+          rm -rf app/build/outputs/apk/release
           ./gradlew :app:testDebugUnitTest :app:assembleRelease --build-cache --no-daemon --stacktrace
           APK_SRC="$(find app/build/outputs/apk/release -name '*.apk' ! -name '*-unaligned*' ! -name '*-unsigned*' | sort | head -n 1)"
           test -n "$APK_SRC" && test -f "$APK_SRC"
@@ -178,23 +189,24 @@ jobs:
           import sys, zipfile
           apk_path = sys.argv[1]
           with zipfile.ZipFile(apk_path) as zf:
-              names = zf.namelist()
-          assert "lib/arm64-v8a/libaegis_yarax.so" in names, "Missing arm64-v8a libaegis_yarax.so"
-          assert "lib/x86_64/libaegis_yarax.so" in names, "Missing x86_64 libaegis_yarax.so"
-          assert "lib/arm64-v8a/libaegis_ui.so" in names, "Missing arm64-v8a libaegis_ui.so"
-          assert "lib/x86_64/libaegis_ui.so" in names, "Missing x86_64 libaegis_ui.so"
-          bundled_core = "assets/customrules/custom_rules.yar"
-          bundled_extra = "assets/customrules/eicar_and_mobile.yar"
-          assert bundled_core in names, f"Missing bundled rules: {bundled_core}"
-          assert bundled_extra in names, f"Missing secondary bundled rules: {bundled_extra}"
-          with zipfile.ZipFile(apk_path) as zf:
-              core_info = zf.getinfo(bundled_core)
-              extra_info = zf.getinfo(bundled_extra)
-              extra_text = zf.read(bundled_extra).decode("utf-8")
-          assert core_info.file_size > 1_000_000, f"Bundled core rules unexpectedly small: {core_info.file_size} bytes"
-          assert extra_info.file_size > 500, f"Secondary bundled rules unexpectedly small: {extra_info.file_size} bytes"
-          assert "EICAR_Virus_Test_Sample" in extra_text, "Missing EICAR_Virus_Test_Sample rule in secondary ruleset"
-          print(f"Verified Release APK ({apk_path}): native YARA-X & Rust UI ABIs present, core={core_info.file_size} bytes, extra={extra_info.file_size} bytes.")
+              names = set(zf.namelist())
+              for req in [
+                  "lib/arm64-v8a/libaegis_yarax.so",
+                  "lib/x86_64/libaegis_yarax.so",
+                  "lib/arm64-v8a/libaegis_ui.so",
+                  "lib/x86_64/libaegis_ui.so",
+                  "assets/customrules/custom_rules.yar",
+                  "assets/customrules/eicar_and_mobile.yar",
+                  "assets/customrules/rules_meta.properties",
+              ]:
+                  assert req in names, f"Missing {req}"
+              core_info = zf.getinfo("assets/customrules/custom_rules.yar")
+              extra_info = zf.getinfo("assets/customrules/eicar_and_mobile.yar")
+              extra_text = zf.read("assets/customrules/eicar_and_mobile.yar").decode("utf-8")
+              assert core_info.file_size > 1_000_000, f"Bundled core rules unexpectedly small: {core_info.file_size} bytes"
+              assert extra_info.file_size > 500, f"Secondary bundled rules unexpectedly small: {extra_info.file_size} bytes"
+              assert "EICAR_Virus_Test_Sample" in extra_text, "Missing EICAR_Virus_Test_Sample rule in secondary ruleset"
+              print(f"Verified Release APK ({apk_path}): native YARA-X & Rust UI ABIs present, core={core_info.file_size} bytes, extra={extra_info.file_size} bytes.")
           PY
           echo "APK_SRC=$APK_SRC" >> "$GITHUB_ENV"
 
