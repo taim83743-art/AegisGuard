@@ -152,7 +152,7 @@ fn fs_glass(in: VsOut) -> @location(0) vec4<f32> {
     // Specular rim border with subtle chromatic glint.
     let rim_w = max(panel.lighting.y, 1.0);
     let rim_mask = smoothstep(-rim_w * 1.4, -rim_w * 0.2, dist) * (1.0 - smoothstep(-0.35, 0.75, dist));
-    let rim_light = pow(clamp(abs(dot(normal, light_dir)), 0.0, 1.0), 1.4) * 0.75 + 0.25;
+    let rim_light = pow(clamp(abs(dot(normal, light_dir)), 0.0001, 1.0), 1.4) * 0.75 + 0.25;
     let rim_color = mix(vec3<f32>(0.90, 0.96, 1.0), vec3<f32>(1.0, 0.98, 0.96), ndotl);
     glass_rgb = glass_rgb + rim_color * rim_mask * rim_light * panel.lighting.x * mix(0.85, 0.62, is_dark);
 

@@ -68,56 +68,84 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-          if [ -x "$SDKMANAGER" ]; then
-            (set +o pipefail; yes | "$SDKMANAGER" --licenses >/dev/null 2>&1) || true
-            PACKAGES=()
-            [ -d "$SDK_ROOT/platforms/android-37.0" ] || [ -d "$SDK_ROOT/platforms/android-37" ] || PACKAGES+=("platforms;android-37.0")
-            [ -d "$SDK_ROOT/build-tools/37.0.0" ] || PACKAGES+=("build-tools;37.0.0")
-            if [ "${#PACKAGES[@]}" -gt 0 ]; then
-              echo "Installing Android SDK packages: ${PACKAGES[*]}"
-              (set +o pipefail; yes | "$SDKMANAGER" "${PACKAGES[@]}" "platform-tools") || (set +o pipefail; yes | "$SDKMANAGER" "platforms;android-37" "build-tools;37.0.0" "platform-tools") || true
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            if [ -d "/usr/local/lib/android/sdk" ]; then
+              SDK_ROOT="/usr/local/lib/android/sdk"
+            else
+              SDK_ROOT="$HOME/Android/Sdk"
             fi
           fi
+          mkdir -p "$SDK_ROOT"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          fi
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager || true)"
+          fi
+
+          if [ -n "$SDKMANAGER" ] && [ -x "$SDKMANAGER" ]; then
+            (set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1) || true
+            (set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "build-tools;37.0.0" >/dev/null 2>&1) || true
+            if [ ! -d "$SDK_ROOT/platforms/android-37" ] && [ ! -d "$SDK_ROOT/platforms/android-37.0" ]; then
+              echo "Installing Android SDK 37 platform..."
+              (set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37") || \
+                (set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37.0") || true
+            fi
+          fi
+
           NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
           if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
             NDK_DIR="$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
           fi
           if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
-            if [ -x "$SDKMANAGER" ]; then
+            if [ -n "$SDKMANAGER" ] && [ -x "$SDKMANAGER" ]; then
               echo "Installing Android NDK 27.2.12479018..."
-              (set +o pipefail; yes | "$SDKMANAGER" "ndk;27.2.12479018")
-              NDK_DIR="$SDK_ROOT/ndk/27.2.12479018"
+              (set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;27.2.12479018")
+              NDK_DIR="$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
             fi
           fi
           test -n "$NDK_DIR" && test -d "$NDK_DIR"
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "Using Android SDK: $SDK_ROOT"
           echo "Using Android NDK: $NDK_DIR"
 
       - name: Test & compile Rust egui + Liquid Glass UI (libaegis_ui.so)
         shell: bash
         run: |
           set -euo pipefail
+          REPO_ROOT="$PWD"
           rustc --version
           cargo ndk --version
           rustup target list --installed
-          cargo test --lib --manifest-path native/aegis_rust_ui/Cargo.toml -- --nocapture
-          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/x86_64
-          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
-          CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
-          cargo ndk \
-            -t arm64-v8a \
-            -t x86_64 \
-            -P 24 \
-            -o app/src/main/jniLibs \
-            build --release --manifest-path native/aegis_rust_ui/Cargo.toml
+          mkdir -p "$REPO_ROOT/app/src/main/jniLibs/arm64-v8a" "$REPO_ROOT/app/src/main/jniLibs/x86_64"
+          (
+            cd "$REPO_ROOT/native/aegis_rust_ui"
+            cargo test --lib -- --nocapture
+            CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+            CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+            cargo ndk \
+              -t arm64-v8a \
+              -t x86_64 \
+              -P 24 \
+              -o "$REPO_ROOT/app/src/main/jniLibs" \
+              build --release
+          )
           test -s app/src/main/jniLibs/arm64-v8a/libaegis_ui.so
           test -s app/src/main/jniLibs/x86_64/libaegis_ui.so
-          ls -lh app/src/main/jniLibs/arm64-v8a/libaegis_ui.so app/src/main/jniLibs/x86_64/libaegis_ui.so
+          test -s app/src/main/jniLibs/arm64-v8a/libaegis_yarax.so
+          test -s app/src/main/jniLibs/x86_64/libaegis_yarax.so
+          ls -lh \
+            app/src/main/jniLibs/arm64-v8a/libaegis_ui.so \
+            app/src/main/jniLibs/x86_64/libaegis_ui.so \
+            app/src/main/jniLibs/arm64-v8a/libaegis_yarax.so \
+            app/src/main/jniLibs/x86_64/libaegis_yarax.so
 
       - name: Ensure Gradle wrapper is executable
         run: chmod +x ./gradlew
@@ -153,6 +181,7 @@ jobs:
           SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          rm -f my-upload-key.jks
           if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$SECRET_STORE_PASSWORD" ] && [ -n "$SECRET_KEY_PASSWORD" ]; then
             printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > my-upload-key.jks
             echo "STORE_PASSWORD=$SECRET_STORE_PASSWORD" >> "$GITHUB_ENV"
@@ -182,7 +211,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           rm -rf app/build/outputs/apk/release
-          ./gradlew :app:testDebugUnitTest :app:assembleRelease --build-cache --no-daemon --stacktrace
+          ./gradlew :app:testDebugUnitTest :app:assembleRelease --build-cache --no-configuration-cache --no-daemon --stacktrace
           APK_SRC="$(find app/build/outputs/apk/release -name '*.apk' ! -name '*-unaligned*' ! -name '*-unsigned*' | sort | head -n 1)"
           test -n "$APK_SRC" && test -f "$APK_SRC"
           python3 - "$APK_SRC" <<'PY'
