@@ -256,7 +256,7 @@ fun SettingsScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Rounded.UploadFile, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("YARA-X Custom Rules", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            Text("YARA-X Rules (Built-in Core)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                         }
                         DiagnosticLine(
                             label = "Loaded File(s)",

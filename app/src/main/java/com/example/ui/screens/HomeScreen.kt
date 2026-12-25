@@ -119,8 +119,8 @@ fun HomeScreen(
             heroStatus = HeroShieldStatus.WARNING
             accentColor = sec.warning
             secondaryColor = sec.scanning
-            statusHeadline = "YARA-X Rules Required"
-            statusSubtitle = "Import a .yar or .yara file to /files/customrules/custom_rules.yar to enable scanning."
+            statusHeadline = "Rules Cleared"
+            statusSubtitle = "Open the Rules tab and tap Restore Built-in Core Rules to re-enable scanning."
         }
         else -> {
             heroStatus = HeroShieldStatus.PROTECTED
@@ -375,11 +375,11 @@ fun HomeScreen(
                 item {
                     ExpressiveActionCard(
                         icon = Icons.Rounded.CloudDownload,
-                        title = "YARA-X Rules File Required",
-                        description = "Import or download a .yar / .yara rules file into /files/customrules/custom_rules.yar before scanning.",
+                        title = "Restore Built-in Core Rules",
+                        description = "Open the Rules tab to restore the pre-installed YARA-Forge Core rules pack instantly offline.",
                         containerColor = sec.warningContainer,
                         accent = sec.warning,
-                        buttonLabel = "Import YARA Rules (.yar)",
+                        buttonLabel = "Open Rules Tab",
                         testTag = "home_download_db_card",
                         onClick = onOpenDatabase
                     )

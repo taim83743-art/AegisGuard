@@ -141,15 +141,11 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     init {
-        runCatching { RuntimeAssetsManager.ensureInstalled(context) }
         runCatching { Shizuku.addRequestPermissionResultListener(shizukuPermissionListener) }
-        refreshEnvironmentAndDatabase()
         viewModelScope.launch(Dispatchers.IO) {
-            val rulesDir = RuntimeAssetsManager.getYaraRulesDir(context)
-            val initialStatus = SignatureDatabaseParser.inspectLocalDatabase(rulesDir)
-            if (!initialStatus.isReady) {
-                downloadCoreRulesAutomatically()
-            }
+            // Fast first-launch copy of bundled sanitized YARA-Forge Core rules into /files/customrules/.
+            runCatching { RuntimeAssetsManager.ensureInstalled(context) }
+            refreshEnvironmentAndDatabaseInternal()
 
             val current = prefsManager.settingsFlow.first()
             if (current.backgroundMonitorEnabled) {
@@ -168,38 +164,36 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun refreshEnvironmentAndDatabase() {
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { RuntimeAssetsManager.ensureInstalled(context) }
-            val rulesDir = RuntimeAssetsManager.getYaraRulesDir(context)
-            val diag = RuntimeAssetsManager.getDiagnostics(context)
-            val dbStatus = SignatureDatabaseParser.inspectLocalDatabase(rulesDir)
-            if (dbStatus.isReady && com.example.engine.YaraXNativeBridge.isNativeAvailable()) {
-                com.example.engine.YaraXNativeBridge.ensureDirectoryRulesLoaded(
-                    rulesDir,
-                    RuntimeAssetsManager.getCompiledYarcFile(context)
-                )
-            }
-            val appsCount = runCatching {
-                context.packageManager.getInstalledApplications(0).size
-            }.getOrDefault(0)
-            val sampleExists = File(RuntimeAssetsManager.getVerificationDir(context), "engine_health_check.txt").exists()
+            refreshEnvironmentAndDatabaseInternal()
+        }
+    }
 
-            val pendingUninstalls = dao.getPendingUninstallThreats()
-            for (threat in pendingUninstalls) {
-                val pkg = threat.packageName
-                if (!pkg.isNullOrBlank() && !remediationManager.isPackageStillInstalled(pkg)) {
-                    dao.updateThreatAction(threat.id, ThreatAction.REMOVED.name)
-                }
-            }
+    private suspend fun refreshEnvironmentAndDatabaseInternal() {
+        runCatching { RuntimeAssetsManager.ensureInstalled(context) }
+        val rulesDir = RuntimeAssetsManager.getYaraRulesDir(context)
+        val diag = RuntimeAssetsManager.getDiagnostics(context)
+        val dbStatus = SignatureDatabaseParser.inspectLocalDatabase(rulesDir)
+        val appsCount = runCatching {
+            context.packageManager.getInstalledApplications(0).size
+        }.getOrDefault(0)
+        val sampleExists = File(RuntimeAssetsManager.getVerificationDir(context), "engine_health_check.txt").exists()
 
-            _uiState.update {
-                it.copy(
-                    diagnostics = diag,
-                    dbStatus = dbStatus,
-                    installedAppsCount = appsCount,
-                    eicarSampleActive = sampleExists,
-                    isCheckingInitialRules = false
-                )
+        val pendingUninstalls = dao.getPendingUninstallThreats()
+        for (threat in pendingUninstalls) {
+            val pkg = threat.packageName
+            if (!pkg.isNullOrBlank() && !remediationManager.isPackageStillInstalled(pkg)) {
+                dao.updateThreatAction(threat.id, ThreatAction.REMOVED.name)
             }
+        }
+
+        _uiState.update {
+            it.copy(
+                diagnostics = diag,
+                dbStatus = dbStatus,
+                installedAppsCount = appsCount,
+                eicarSampleActive = sampleExists,
+                isCheckingInitialRules = false
+            )
         }
     }
 
@@ -555,6 +549,37 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(rulesImportErrorTitle = null, rulesImportErrorDetail = null) }
     }
 
+    fun restoreBundledCoreRules() {
+        if (_uiState.value.isUpdatingDb) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update {
+                it.copy(
+                    isUpdatingDb = true,
+                    updateFeedbackMessage = null,
+                    updateFeedbackIsError = false,
+                    dbUpdateProgress = DbUpdateProgress.Checking("Restoring built-in YARA-Forge Core rules…")
+                )
+            }
+            val result = dbUpdater.restoreBundledCoreRules()
+            if (result.updated) {
+                dao.clearCleanCache()
+            }
+            val updatedDbStatus = SignatureDatabaseParser.inspectLocalDatabase(RuntimeAssetsManager.getYaraRulesDir(context))
+            val diag = RuntimeAssetsManager.getDiagnostics(context)
+            _uiState.update {
+                it.copy(
+                    isUpdatingDb = false,
+                    dbUpdateProgress = DbUpdateProgress.Idle,
+                    dbStatus = updatedDbStatus,
+                    diagnostics = diag,
+                    updateFeedbackMessage = if (result.success) result.summary else "${result.summary}: ${result.errorDetail.orEmpty()}",
+                    updateFeedbackIsError = !result.success,
+                    statusSnackbar = result.summary
+                )
+            }
+        }
+    }
+
     fun removeCustomRules() {
         if (_uiState.value.isUpdatingDb) return
         viewModelScope.launch(Dispatchers.IO) {
@@ -566,9 +591,9 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
                 it.copy(
                     dbStatus = updatedDbStatus,
                     diagnostics = diag,
-                    updateFeedbackMessage = "Cleared custom rules from files/customrules/. Import a .yar or .yara file to enable YARA-X scanning.",
+                    updateFeedbackMessage = "Cleared rules from files/customrules/. Tap Restore Built-in Core Rules to re-enable YARA-Forge Core.",
                     updateFeedbackIsError = false,
-                    statusSnackbar = "Custom YARA-X rules cleared."
+                    statusSnackbar = "Rules cleared."
                 )
             }
         }

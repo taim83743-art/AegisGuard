@@ -93,7 +93,7 @@ fun DatabaseScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "${YaraXNativeBridge.getRuntimeLabel()} · Sole scanning engine. Stores validated .yar / .yara files in /files/customrules/.",
+                    text = "${YaraXNativeBridge.getRuntimeLabel()} · Ships with YARA-Forge Core rules pre-installed and ready offline in /files/customrules/.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -127,7 +127,7 @@ fun DatabaseScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 val loadedNames = dbStatus.components.filter { it.installed }.joinToString(", ") { it.fileName }
                                 Text(
-                                    text = if (dbStatus.isReady) "YARA-X Rules Active" else "Rules File Required",
+                                    text = if (dbStatus.isReady) "YARA-Forge Core Ready" else "Built-in Rules Cleared",
                                     style = MaterialTheme.typography.titleLarge,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -135,7 +135,7 @@ fun DatabaseScreen(
                                     text = if (dbStatus.isReady) {
                                         "${loadedNames.ifBlank { "custom_rules.yar" }} · ${FormatUtils.formatCount(dbStatus.totalSignatures)} rule(s) · ${FormatUtils.formatBytes(dbStatus.totalSizeBytes)}"
                                     } else {
-                                        "YARA-X requires a .yar or .yara rules file in /files/customrules/ before scanning."
+                                        "Tap Restore Built-in Core Rules below to re-enable YARA-Forge Core instantly offline."
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -186,22 +186,18 @@ fun DatabaseScreen(
 
                         Spacer(modifier = Modifier.height(18.dp))
                         Button(
-                            onClick = onImportLocalDb,
+                            onClick = onUpdateNow,
                             enabled = !uiState.isUpdatingDb,
                             shapes = com.example.ui.components.expressiveButtonShapes(),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(62.dp)
-                                .testTag("import_database_button")
+                                .testTag("update_database_button")
                         ) {
-                            Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(22.dp))
+                            Icon(Icons.Rounded.VerifiedUser, contentDescription = null, modifier = Modifier.size(22.dp))
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = when {
-                                    uiState.isUpdatingDb -> "Validating…"
-                                    dbStatus.isReady -> "Replace / Import New Rules"
-                                    else -> "Import YARA Rules (.yar / .zip)"
-                                },
+                                text = if (uiState.isUpdatingDb) "Restoring…" else "Restore Built-in Core Rules",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
@@ -210,17 +206,17 @@ fun DatabaseScreen(
                         Spacer(modifier = Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             OutlinedButton(
-                                onClick = onUpdateNow,
+                                onClick = onImportLocalDb,
                                 enabled = !uiState.isUpdatingDb,
                                 shapes = com.example.ui.components.expressiveButtonShapes(),
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(52.dp)
-                                    .testTag("update_database_button")
+                                    .testTag("import_database_button")
                             ) {
-                                Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Download Rules", maxLines = 1)
+                                Text("Replace (.yar/.zip)", maxLines = 1)
                             }
                             if (dbStatus.isReady) {
                                 OutlinedButton(
@@ -234,7 +230,7 @@ fun DatabaseScreen(
                                 ) {
                                     Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Clear Custom Rules", maxLines = 1)
+                                    Text("Clear Rules", maxLines = 1)
                                 }
                             }
                         }

@@ -4,25 +4,31 @@ import android.content.Context
 import android.os.Build
 import android.os.Environment
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 
 /**
  * Manages internal storage paths for the VirusTotal YARA-X engine:
  *  - Rules directory: `files/customrules/` (`File(context.filesDir, "customrules")`)
- *  - Active rules file: `files/customrules/custom_rules.yar` (`.yar` / `.yara` required before scanning)
+ *  - Active rules file: `files/customrules/custom_rules.yar` (pre-installed from bundled YARA-Forge Core)
+ *  - Rules metadata cache: `files/customrules/rules_meta.properties` (fast O(1) startup inspection)
  *  - Compiled YARA-X binary cache: `files/customrules/compiled.yarc`
  *  - Validation staging file: `cacheDir/temp_validate.yar`
  *  - Quarantine vault: `files/quarantine/`
- *
- * By design, no pre-bundled malware rules are auto-installed; YARA-X requires a user-supplied
- * or downloaded `.yar` / `.yara` rules file before scanning can detect anything.
  */
 object RuntimeAssetsManager {
 
     const val YARA_RULES_DIR_NAME = "customrules"
     const val CUSTOM_RULES_FILE_NAME = "custom_rules.yar"
+    const val RULES_META_FILE_NAME = "rules_meta.properties"
     const val COMPILED_CACHE_FILE_NAME = "compiled.yarc"
     const val TEMP_VALIDATE_FILE_NAME = "temp_validate.yar"
+
+    const val BUNDLED_RULES_ASSET_PATH = "customrules/custom_rules.yar"
+    const val BUNDLED_META_ASSET_PATH = "customrules/rules_meta.properties"
+    const val USER_CLEARED_MARKER_FILE = ".user_cleared"
+
+    private const val COPY_BUFFER_SIZE = 32_768
 
     private val SU_CANDIDATES = arrayOf(
         "/system/bin/su",
@@ -44,6 +50,8 @@ object RuntimeAssetsManager {
     fun getRulesRoot(context: Context): File = getYaraRulesDir(context)
 
     fun getCustomRulesFile(context: Context): File = File(getYaraRulesDir(context), CUSTOM_RULES_FILE_NAME)
+
+    fun getRulesMetaFile(context: Context): File = File(getYaraRulesDir(context), RULES_META_FILE_NAME)
 
     fun getCompiledYarcFile(context: Context): File = File(getYaraRulesDir(context), COMPILED_CACHE_FILE_NAME)
 
@@ -91,6 +99,8 @@ object RuntimeAssetsManager {
     fun hasUsableDatabase(rulesDir: File): Boolean {
         val ruleFiles = getAllRuleFiles(rulesDir)
         if (ruleFiles.isEmpty()) return false
+        val cachedCount = SignatureDatabaseParser.readCachedRuleCount(rulesDir)
+        if (cachedCount != null && cachedCount > 0L) return true
         return ruleFiles.any { SignatureDatabaseParser.countRulesInFile(it) > 0L }
     }
 
@@ -101,7 +111,8 @@ object RuntimeAssetsManager {
 
     /**
      * Ensures required internal folders (`files/customrules` and `files/quarantine`) exist
-     * without copying any default rules.
+     * and automatically copies the pre-bundled YARA-Forge Core rules on first launch so the app
+     * works immediately with zero downloads or manual imports.
      */
     @Throws(IOException::class)
     fun ensureInstalled(context: Context) {
@@ -109,6 +120,103 @@ object RuntimeAssetsManager {
         ensureDirectory(rulesDir)
         ensureDirectory(getQuarantineDir(context))
         cleanupTempFiles(rulesDir)
+
+        val customRulesFile = File(rulesDir, CUSTOM_RULES_FILE_NAME)
+        val marker = File(rulesDir, USER_CLEARED_MARKER_FILE)
+        val hasAnyRules = getAllRuleFiles(rulesDir).isNotEmpty()
+        if (!hasAnyRules && !marker.exists() && !customRulesFile.exists()) {
+            copyBundledCoreRulesLocked(context, rulesDir)
+        }
+    }
+
+    /**
+     * Restores the bundled YARA-Forge Core rules pack directly from APK assets into
+     * `files/customrules/custom_rules.yar`.
+     */
+    @Throws(IOException::class)
+    fun restoreBundledCoreRules(context: Context): Boolean {
+        val rulesDir = getYaraRulesDir(context)
+        ensureDirectory(rulesDir)
+        File(rulesDir, USER_CLEARED_MARKER_FILE).delete()
+        File(rulesDir, COMPILED_CACHE_FILE_NAME).delete()
+        invalidateEngineCache()
+        return copyBundledCoreRulesLocked(context, rulesDir)
+    }
+
+    @Synchronized
+    private fun copyBundledCoreRulesLocked(context: Context, rulesDir: File): Boolean {
+        val destFile = File(rulesDir, CUSTOM_RULES_FILE_NAME)
+        val metaDest = File(rulesDir, RULES_META_FILE_NAME)
+        val tmpRules = File(rulesDir, "$CUSTOM_RULES_FILE_NAME.tmp")
+        val tmpMeta = File(rulesDir, "$RULES_META_FILE_NAME.tmp")
+
+        return try {
+            val assetManager = context.assets
+            assetManager.open(BUNDLED_RULES_ASSET_PATH).use { input ->
+                FileOutputStream(tmpRules).use { output ->
+                    val buf = ByteArray(COPY_BUFFER_SIZE)
+                    var read: Int
+                    while (input.read(buf).also { read = it } != -1) {
+                        output.write(buf, 0, read)
+                    }
+                    output.fd.sync()
+                }
+            }
+            if (!tmpRules.isFile || tmpRules.length() == 0L) {
+                tmpRules.delete()
+                return false
+            }
+            if (!tmpRules.renameTo(destFile)) {
+                destFile.delete()
+                if (!tmpRules.renameTo(destFile)) {
+                    tmpRules.copyTo(destFile, overwrite = true)
+                    tmpRules.delete()
+                }
+            }
+
+            runCatching {
+                assetManager.open(BUNDLED_META_ASSET_PATH).use { input ->
+                    FileOutputStream(tmpMeta).use { output ->
+                        val buf = ByteArray(4096)
+                        var read: Int
+                        while (input.read(buf).also { read = it } != -1) {
+                            output.write(buf, 0, read)
+                        }
+                        output.fd.sync()
+                    }
+                }
+                if (!tmpMeta.renameTo(metaDest)) {
+                    metaDest.delete()
+                    if (!tmpMeta.renameTo(metaDest)) {
+                        tmpMeta.copyTo(metaDest, overwrite = true)
+                        tmpMeta.delete()
+                    }
+                }
+            }.onFailure {
+                tmpMeta.delete()
+            }
+            true
+        } catch (_: Exception) {
+            tmpRules.delete()
+            tmpMeta.delete()
+            false
+        }
+    }
+
+    fun writeRulesMetadata(rulesDir: File, ruleCount: Long, source: String, fileSizeBytes: Long) {
+        runCatching {
+            val metaFile = File(rulesDir, RULES_META_FILE_NAME)
+            metaFile.writeText(
+                buildString {
+                    appendLine("version=1")
+                    appendLine("source=$source")
+                    appendLine("rule_count=$ruleCount")
+                    appendLine("active_rule_count=$ruleCount")
+                    appendLine("file_size=$fileSizeBytes")
+                },
+                Charsets.UTF_8
+            )
+        }
     }
 
     fun isIgnoringBatteryOptimizations(context: Context): Boolean {
@@ -129,9 +237,9 @@ object RuntimeAssetsManager {
 
         val note = when {
             !nativeReady -> "Native VirusTotal YARA-X v$yaraVer library failed to load on ${Build.SUPPORTED_ABIS.joinToString(", ")}."
-            !dbReady -> "VirusTotal YARA-X v$yaraVer ready. Import a .yar or .yara rules file into files/customrules/custom_rules.yar to enable scanning."
-            !allFiles -> "VirusTotal YARA-X v$yaraVer active with files/customrules/. Grant All Files Access for full shared storage scanning."
-            else -> "VirusTotal YARA-X v$yaraVer (sole native engine, Pulley VM) active offline with files/customrules/."
+            !dbReady -> "VirusTotal YARA-X v$yaraVer ready. Tap Restore Core Rules in the Rules tab to load built-in YARA-Forge Core rules."
+            !allFiles -> "VirusTotal YARA-X v$yaraVer ready with pre-installed YARA-Forge Core rules. Grant All Files Access for full shared storage scanning."
+            else -> "VirusTotal YARA-X v$yaraVer (sole native engine, Pulley VM) active offline with pre-installed YARA-Forge Core rules."
         }
 
         return EngineDiagnostics(

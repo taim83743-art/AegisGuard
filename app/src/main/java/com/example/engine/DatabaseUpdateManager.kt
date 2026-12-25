@@ -176,6 +176,13 @@ class DatabaseUpdateManager(private val context: Context) {
             if (tempYarcFile.isFile && tempYarcFile.length() > 0L) {
                 installAtomically(tempYarcFile, cacheYarcFile)
             }
+            File(rulesDir, RuntimeAssetsManager.USER_CLEARED_MARKER_FILE).delete()
+            RuntimeAssetsManager.writeRulesMetadata(
+                rulesDir = rulesDir,
+                ruleCount = compiledRuleCount.toLong(),
+                source = "custom_import",
+                fileSizeBytes = destFile.length()
+            )
             RuntimeAssetsManager.invalidateEngineCache()
             if (YaraXNativeBridge.isNativeAvailable()) {
                 YaraXNativeBridge.ensureDirectoryRulesLoaded(rulesDir, cacheYarcFile)
@@ -283,6 +290,13 @@ class DatabaseUpdateManager(private val context: Context) {
             if (tempYarcFile.isFile && tempYarcFile.length() > 0L) {
                 installAtomically(tempYarcFile, cacheYarcFile)
             }
+            File(rulesDir, RuntimeAssetsManager.USER_CLEARED_MARKER_FILE).delete()
+            RuntimeAssetsManager.writeRulesMetadata(
+                rulesDir = rulesDir,
+                ruleCount = compiledCount.toLong(),
+                source = "yara-forge-core",
+                fileSizeBytes = destFile.length()
+            )
             RuntimeAssetsManager.invalidateEngineCache()
             if (YaraXNativeBridge.isNativeAvailable()) {
                 YaraXNativeBridge.ensureDirectoryRulesLoaded(rulesDir, cacheYarcFile)
@@ -316,9 +330,33 @@ class DatabaseUpdateManager(private val context: Context) {
         val dir = RuntimeAssetsManager.getYaraRulesDir(context)
         var removedAny = false
         dir.listFiles().orEmpty().forEach { f ->
-            if (f.isFile && f.delete()) removedAny = true
+            if (f.isFile && !f.name.startsWith(".") && f.delete()) removedAny = true
         }
+        runCatching { File(dir, RuntimeAssetsManager.USER_CLEARED_MARKER_FILE).createNewFile() }
         removedAny
+    }
+
+    suspend fun restoreBundledCoreRules(): DbUpdateResult = withContext(Dispatchers.IO) {
+        val ok = runCatching { RuntimeAssetsManager.restoreBundledCoreRules(context) }.getOrDefault(false)
+        if (ok) {
+            val rulesDir = RuntimeAssetsManager.getYaraRulesDir(context)
+            val status = SignatureDatabaseParser.inspectLocalDatabase(rulesDir)
+            DbUpdateResult(
+                success = true,
+                updated = true,
+                upToDate = false,
+                summary = "Restored ${status.totalSignatures} built-in YARA-Forge Core rules",
+                changedComponents = listOf(RuntimeAssetsManager.CUSTOM_RULES_FILE_NAME)
+            )
+        } else {
+            DbUpdateResult(
+                success = false,
+                updated = false,
+                upToDate = false,
+                summary = "Restore Failed",
+                errorDetail = "Could not copy bundled YARA-Forge Core rules from APK assets."
+            )
+        }
     }
 
     fun isZipArchive(bytes: ByteArray): Boolean {
@@ -415,24 +453,35 @@ class DatabaseUpdateManager(private val context: Context) {
     fun sanitizeYaraRuleSource(rawText: String): String {
         if (rawText.isBlank()) return ""
 
-        val importRegex = Regex("""^\s*import\s+"([^"]+)"\s*;?""", RegexOption.MULTILINE)
-        val discoveredImports = importRegex.findAll(rawText).map { it.groupValues[1] }.toSet()
+        val normalized = rawText
+            .removePrefix("\uFEFF")
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+
+        val importRegex = Regex("""^[ \t]*import[ \t]+"([^"]+)"[ \t]*;?[ \t]*$""", RegexOption.MULTILINE)
+        val discoveredImports = importRegex.findAll(normalized).map { it.groupValues[1] }.toSet()
         val unsupportedModules = (discoveredImports - SUPPORTED_NATIVE_MODULES) + setOf("dotnet", "androguard", "magic")
 
-        var cleaned = rawText
+        var cleaned = normalized
         for (mod in unsupportedModules) {
-            val modImportRegex = Regex("""^\s*import\s+"$mod"\s*;?""", RegexOption.MULTILINE)
+            val modImportRegex = Regex("""^[ \t]*import[ \t]+"${Regex.escape(mod)}"[ \t]*;?[ \t]*$""", RegexOption.MULTILINE)
             cleaned = cleaned.replace(modImportRegex, "// [AegisGuard Bypassed Import] import \"$mod\";")
         }
 
-        val ruleStartRegex = Regex("""^\s*((?:(?:private|global)\s+)?rule\s+([A-Za-z0-9_]+)[^{]*\{)""", RegexOption.MULTILINE)
+        val ruleStartRegex = Regex("""^[ \t]*((?:(?:private|global)[ \t]+)?rule[ \t]+([A-Za-z0-9_]+)[^{]*\{)""", RegexOption.MULTILINE)
         val matches = ruleStartRegex.findAll(cleaned).toList()
         if (matches.isEmpty()) {
             return cleaned
         }
 
-        val sb = StringBuilder()
-        sb.append(cleaned.substring(0, matches[0].range.first))
+        // Precompile module matchers once outside the loop (avoids 15,000+ Regex allocations on Core rules).
+        val unsupportedMatchers = unsupportedModules.map { mod -> Regex("""\b${Regex.escape(mod)}\.""") }
+        val conditionStartRegex = Regex("""^[ \t]*condition[ \t]*:""", RegexOption.MULTILINE)
+        val lineCommentRegex = Regex("""//.*""")
+        val quotedStringRegex = Regex(""""(?:\\.|[^"\\])*"""")
+
+        val sb = StringBuilder(cleaned.length)
+        sb.append(cleaned, 0, matches[0].range.first)
 
         for (i in matches.indices) {
             val start = matches[i].range.first
@@ -441,12 +490,13 @@ class DatabaseUpdateManager(private val context: Context) {
             val headerMatch = matches[i]
             val fullHeader = headerMatch.groupValues[1]
             val ruleName = headerMatch.groupValues[2]
-            val isPrivate = fullHeader.contains("private")
+            val isPrivate = fullHeader.trimStart().startsWith("private ")
 
-            val hasUnsupportedModule = unsupportedModules.any { mod ->
-                Regex("""\b$mod\.""").containsMatchIn(chunk)
-            }
+            val condMatch = conditionStartRegex.find(chunk)
+            val condSlice = if (condMatch != null) chunk.substring(condMatch.range.first) else chunk
+            val condCode = quotedStringRegex.replace(lineCommentRegex.replace(condSlice, ""), "\"\"")
 
+            val hasUnsupportedModule = unsupportedMatchers.any { it.containsMatchIn(condCode) }
             if (hasUnsupportedModule) {
                 val prefix = if (isPrivate) "private " else ""
                 sb.append("${prefix}rule $ruleName {\n")

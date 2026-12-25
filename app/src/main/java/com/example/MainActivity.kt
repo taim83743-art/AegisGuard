@@ -90,8 +90,6 @@ import com.example.ui.screens.ActiveScanScreen
 import com.example.ui.screens.ActivityScreen
 import com.example.ui.screens.DatabaseScreen
 import com.example.ui.screens.HomeScreen
-import com.example.ui.screens.RulesDownloadingScreen
-import com.example.ui.screens.RulesSetupGateScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.ThreatRemovalConfirmationDialog
 import com.example.ui.theme.AegisGuardTheme
@@ -213,53 +211,27 @@ private fun AegisGuardRoot(viewModel: AntivirusViewModel) {
         viewModel.consumeSnackbar()
     }
 
-    val isRulesGateActive = !uiState.dbStatus.isReady
     val isScanning = uiState.scanProgress !is ScanProgressState.Idle
 
-    if (isRulesGateActive) {
-        BackHandler(enabled = uiState.rulesImportErrorDetail == null && !uiState.isUpdatingDb) {
-            // Mandatory full-screen YARA-X rules gate: block bypassing back into the app.
-        }
-        if (uiState.isUpdatingDb) {
-            RulesDownloadingScreen(
-                uiState = uiState,
-                onCancelToManualImport = { viewModel.cancelInitialDownloadToManual() },
-                modifier = Modifier.fillMaxSize()
-            )
-        } else if (uiState.isCheckingInitialRules) {
-            Surface(
+    if (uiState.isCheckingInitialRules) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.background
+        ) {
+            androidx.compose.foundation.layout.Box(
                 modifier = Modifier.fillMaxSize(),
-                color = MaterialTheme.colorScheme.background
+                contentAlignment = Alignment.Center
             ) {
-                androidx.compose.foundation.layout.Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        LoadingIndicator()
-                        Spacer(modifier = Modifier.height(14.dp))
-                        Text(
-                            text = "Initializing VirusTotal YARA-X…",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    LoadingIndicator()
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Text(
+                        text = "Loading built-in YARA-Forge Core rules…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
-        } else {
-            RulesSetupGateScreen(
-                uiState = uiState,
-                onDownloadCoreRules = { viewModel.downloadCoreRulesAutomatically(force = true) },
-                onImportYarRules = { dbImportLauncher.launch(arrayOf("*/*")) },
-                onOpenGitHubRulesSearch = {
-                    val searchIntent = Intent(
-                        Intent.ACTION_VIEW,
-                        Uri.parse("https://github.com/search?q=YARA+custom+rules&type=repositories")
-                    )
-                    runCatching { context.startActivity(searchIntent) }
-                },
-                modifier = Modifier.fillMaxSize()
-            )
         }
     } else {
         BackHandler(enabled = !isScanning && uiState.currentDestination != AppDestination.PROTECT) {
@@ -354,7 +326,7 @@ private fun AegisGuardRoot(viewModel: AntivirusViewModel) {
                             AppDestination.DATABASE -> DatabaseScreen(
                                 uiState = uiState,
                                 settings = settings,
-                                onUpdateNow = { viewModel.updateDatabase() },
+                                onUpdateNow = { viewModel.restoreBundledCoreRules() },
                                 onImportLocalDb = { dbImportLauncher.launch(arrayOf("*/*")) },
                                 onRemoveCustomRules = { viewModel.removeCustomRules() },
                                 onToggleAutoUpdate = { viewModel.setAutoUpdate(it) },

@@ -94,23 +94,30 @@ class AntivirusEngineTest {
     }
 
     @Test
-    fun runtimeAssets_freshInstallCreatesCustomRulesDirWithNoBundledRules() {
+    fun runtimeAssets_freshInstallAutoInstallsBundledYaraForgeCoreRules() {
         val context: Context = ApplicationProvider.getApplicationContext()
         RuntimeAssetsManager.getYaraRulesDir(context).deleteRecursively()
         RuntimeAssetsManager.ensureInstalled(context)
 
         val rulesDir = RuntimeAssetsManager.getYaraRulesDir(context)
         val expectedFile = RuntimeAssetsManager.getCustomRulesFile(context)
+        val expectedMeta = RuntimeAssetsManager.getRulesMetaFile(context)
         val expectedCache = RuntimeAssetsManager.getCompiledYarcFile(context)
         val expectedTemp = RuntimeAssetsManager.getTempValidateFile(context)
 
         assertTrue(rulesDir.isDirectory)
         assertTrue(rulesDir.absolutePath.endsWith("/files/customrules"))
         assertTrue(expectedFile.absolutePath.endsWith("/files/customrules/custom_rules.yar"))
+        assertTrue(expectedMeta.isFile)
         assertTrue(expectedCache.absolutePath.endsWith("/files/customrules/compiled.yarc"))
         assertTrue(expectedTemp.absolutePath.endsWith("/temp_validate.yar"))
-        assertFalse("Fresh install must not ship pre-enabled rules", expectedFile.exists())
-        assertFalse(RuntimeAssetsManager.hasUsableDatabase(context))
+        assertTrue("Fresh install must auto-install bundled Core rules", expectedFile.exists() && expectedFile.length() > 1_000_000L)
+        assertTrue("Bundled Core rules must make DB immediately ready", RuntimeAssetsManager.hasUsableDatabase(context))
+
+        val status = SignatureDatabaseParser.inspectLocalDatabase(rulesDir)
+        assertTrue(status.isReady)
+        assertEquals(5088L, status.totalSignatures)
+        assertTrue(status.versionSummary.contains("YARA-Forge Core"))
     }
 
     @Test
@@ -281,15 +288,22 @@ class AntivirusEngineTest {
         val updateMgr = DatabaseUpdateManager(context)
 
         val rawRules = """
-            import "pe"
             import "dotnet"
             import "hash"
+            import "pe"
 
             rule DotnetMalwareRule {
                 meta:
                     description = "Requires dotnet module"
                 condition:
                     dotnet.is_dotnet and dotnet.assembly.version.major == 4
+            }
+
+            rule StringMentionsDotnetLiteral {
+                strings:
+                    ${'$'}m = "dotnet.4.x64.dll" fullword wide
+                condition:
+                    ${'$'}m and pe.is_pe
             }
 
             rule PeStandardMalware {
@@ -304,16 +318,18 @@ class AntivirusEngineTest {
 
         val sanitized = updateMgr.sanitizeYaraRuleSource(rawRules)
 
-        // import "dotnet" must be commented out
-        assertTrue(sanitized.contains("// [AegisGuard Bypassed Import] import \"dotnet\";"))
-        // import "pe" and "hash" must remain intact
-        assertTrue(sanitized.contains("import \"pe\""))
-        assertTrue(sanitized.contains("import \"hash\""))
+        // import "dotnet" must be commented out on its own line without eating import "hash"
+        assertTrue(sanitized.contains("// [AegisGuard Bypassed Import] import \"dotnet\";\nimport \"hash\""))
+        assertTrue(sanitized.contains("\nimport \"pe\""))
 
         // DotnetMalwareRule must be converted to condition: false
         assertTrue(sanitized.contains("rule DotnetMalwareRule {"))
         assertTrue(sanitized.contains("condition:\n        false"))
         assertFalse(sanitized.contains("dotnet.is_dotnet"))
+
+        // Literal string mentioning "dotnet.4.x64.dll" must remain active
+        assertTrue(sanitized.contains("rule StringMentionsDotnetLiteral {"))
+        assertTrue(sanitized.contains("\$m and pe.is_pe"))
 
         // PeStandardMalware must remain fully intact
         assertTrue(sanitized.contains("rule PeStandardMalware {"))

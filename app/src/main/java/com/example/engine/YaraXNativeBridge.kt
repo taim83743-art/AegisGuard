@@ -35,6 +35,11 @@ object YaraXNativeBridge {
     @Volatile
     private var loadedRuleCount: Int = 0
 
+    @Volatile
+    private var lastCompileError: String? = null
+
+    fun getLastCompileError(): String? = lastCompileError
+
     fun isNativeAvailable(): Boolean {
         if (!attempted) {
             synchronized(this) {
@@ -119,17 +124,30 @@ object YaraXNativeBridge {
                         return@synchronized cachedCount
                     }
                 }
-                val compiledCount = if (ruleFiles.size == 1) {
-                    val result = runCatching {
-                        nativeCompileYarFileToYarc(ruleFiles[0].absolutePath, yarcCacheFile.absolutePath)
-                    }.getOrDefault("")
-                    parseOkRuleCount(result)
-                } else {
-                    val combinedSource = buildCombinedRulesSource(ruleFiles)
-                    val result = runCatching {
-                        nativeCompileRulesToFile(combinedSource, yarcCacheFile.absolutePath)
-                    }.getOrDefault("")
-                    parseOkRuleCount(result)
+                val compiledCount = try {
+                    if (ruleFiles.size == 1) {
+                        val result = nativeCompileYarFileToYarc(ruleFiles[0].absolutePath, yarcCacheFile.absolutePath)
+                        if (result.startsWith("OK:")) {
+                            lastCompileError = null
+                            parseOkRuleCount(result)
+                        } else {
+                            lastCompileError = result.removePrefix("ERR:").ifBlank { "YARA-X compilation failed." }
+                            -1
+                        }
+                    } else {
+                        val combinedSource = buildCombinedRulesSource(ruleFiles)
+                        val result = nativeCompileRulesToFile(combinedSource, yarcCacheFile.absolutePath)
+                        if (result.startsWith("OK:")) {
+                            lastCompileError = null
+                            parseOkRuleCount(result)
+                        } else {
+                            lastCompileError = result.removePrefix("ERR:").ifBlank { "YARA-X compilation failed." }
+                            -1
+                        }
+                    }
+                } catch (t: Throwable) {
+                    lastCompileError = t.message ?: t.javaClass.simpleName
+                    -1
                 }
                 if (compiledCount > 0) {
                     loadedSourceKey = key

@@ -135,9 +135,12 @@ jobs:
               names = zf.namelist()
           assert "lib/arm64-v8a/libaegis_yarax.so" in names, "Missing arm64-v8a libaegis_yarax.so"
           assert "lib/x86_64/libaegis_yarax.so" in names, "Missing x86_64 libaegis_yarax.so"
-          bundled_rules = [n for n in names if n.startswith("assets/") and n.endswith((".yar", ".yara", ".yarc"))]
-          assert not bundled_rules, f"Unexpected bundled rules in APK assets: {bundled_rules}"
-          print(f"Verified Release APK ({apk_path}): native YARA-X ABIs present, 0 bundled rules.")
+          bundled_core = "assets/customrules/custom_rules.yar"
+          assert bundled_core in names, f"Missing bundled rules: {bundled_core}"
+          with zipfile.ZipFile(apk_path) as zf:
+              info = zf.getinfo(bundled_core)
+          assert info.file_size > 1_000_000, f"Bundled rules unexpectedly small: {info.file_size} bytes"
+          print(f"Verified Release APK ({apk_path}): native YARA-X ABIs present, bundled YARA-Forge Core rules = {info.file_size} bytes.")
           PY
           echo "APK_SRC=$APK_SRC" >> "$GITHUB_ENV"
 
@@ -194,11 +197,10 @@ jobs:
           body: |
             Automated Android Release APK for **AegisGuard** (sole VirusTotal YARA-X v1.25.0 native engine for `arm64-v8a` & `x86_64`).
 
-            ### What's New & Improvements in v1.1.1
-            - **Recursive Archive Unpacking (.zip / .gz):** Unpacks nested archives and directories recursively until all actual `.yar` and `.yara` rule files are located. Users can select downloaded `.zip` archives directly without manual unzipping.
-            - **Direct .yar Placement & Atomicity:** Automatically extracts and places the compiled `.yar` file directly into `/files/customrules/custom_rules.yar` and `compiled.yarc`, guaranteeing that raw archives never sit in the rules directory.
-            - **Bulletproof Module Compatibility:** Safely bypasses unsupported modules (such as `dotnet`, `androguard`, `magic`) by isolating their conditions, ensuring over 99.5% of YARA-Forge Core rules compile and scan without syntax or type errors.
-            - **Live Animated Download Screen:** Pulsing security shield, real-time percentage counter (`0% - 100%`), byte transfer rate, and wavy progress indicator during downloads.
+            ### What's New & Improvements in v1.2.0
+            - **Pre-Installed YARA-Forge Core Rules (Ready Out of the Box):** The full sanitized YARA-Forge Core pack (5,088 rules: 5,073 active + 15 unsupported `.NET` rules safely bypassed) is bundled directly inside the app and installed automatically on first launch—no downloads or manual imports required.
+            - **Removed 98% Hang & Emulator Crash:** Eliminated the startup download/import gate, removed eager multi-threaded native compilation on launch, fixed the regex loop/newline bug that disabled `import "hash"`, and enabled `largeHeap` for smooth performance on emulators and phones.
+            - **Instant Startup & 1-Tap Restore:** Startup reads cached rule metadata in under a millisecond and opens straight to the main protection screen. Users can restore the built-in Core pack offline at any time from the Rules tab.
             - **Signing Mode:** `${{ steps.signing.outputs.signing_label }}`
             - **Commit:** `${{ github.sha }}`
             - **Checksum:** Included as `.sha256` alongside the APK.
