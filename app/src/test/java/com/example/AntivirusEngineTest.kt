@@ -20,6 +20,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import com.example.engine.DatabaseUpdateManager
+import com.example.engine.YaraXNativeBridge
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.zip.ZipEntry
@@ -101,6 +102,7 @@ class AntivirusEngineTest {
 
         val rulesDir = RuntimeAssetsManager.getYaraRulesDir(context)
         val expectedFile = RuntimeAssetsManager.getCustomRulesFile(context)
+        val expectedExtra = File(rulesDir, RuntimeAssetsManager.BUNDLED_EXTRA_RULES_FILE_NAME)
         val expectedMeta = RuntimeAssetsManager.getRulesMetaFile(context)
         val expectedCache = RuntimeAssetsManager.getCompiledYarcFile(context)
         val expectedTemp = RuntimeAssetsManager.getTempValidateFile(context)
@@ -108,15 +110,23 @@ class AntivirusEngineTest {
         assertTrue(rulesDir.isDirectory)
         assertTrue(rulesDir.absolutePath.endsWith("/files/customrules"))
         assertTrue(expectedFile.absolutePath.endsWith("/files/customrules/custom_rules.yar"))
+        assertTrue("Second bundled rules file must be auto-installed", expectedExtra.isFile && expectedExtra.length() > 500L)
         assertTrue(expectedMeta.isFile)
         assertTrue(expectedCache.absolutePath.endsWith("/files/customrules/compiled.yarc"))
         assertTrue(expectedTemp.absolutePath.endsWith("/temp_validate.yar"))
         assertTrue("Fresh install must auto-install bundled Core rules", expectedFile.exists() && expectedFile.length() > 1_000_000L)
-        assertTrue("Bundled Core rules must make DB immediately ready", RuntimeAssetsManager.hasUsableDatabase(context))
+        assertTrue("Bundled rules must make DB immediately ready", RuntimeAssetsManager.hasUsableDatabase(context))
+
+        val extraText = expectedExtra.readText(Charsets.UTF_8)
+        assertTrue(extraText.contains("rule EICAR_Virus_Test_Sample"))
+        assertTrue(extraText.contains("X5O!P%@AP[4\\\\PZX54(P^)7CC)7}H+H*"))
+        assertTrue(extraText.contains("X5O!P%@AP[4\\\\PZX54(P^)7CC)7}\$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!\$H+H*"))
+        assertTrue(extraText.contains("EICAR virus test (not a virus lol)"))
 
         val status = SignatureDatabaseParser.inspectLocalDatabase(rulesDir)
         assertTrue(status.isReady)
-        assertEquals(5088L, status.totalSignatures)
+        assertEquals(2, status.customRuleFiles)
+        assertEquals(5094L, status.totalSignatures)
         assertTrue(status.versionSummary.contains("YARA-Forge Core"))
     }
 
@@ -343,5 +353,108 @@ class AntivirusEngineTest {
             writeBytes(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x00, 0x00))
         }
         assertTrue(SignatureDatabaseParser.isValidImportCandidate(zipCandidate))
+    }
+
+    @Test
+    fun combinedRulesSource_hoistsAndDeduplicatesImportsBeforeRules() {
+        val file1 = File(tempFolder.root, "custom_rules.yar").apply {
+            writeText(
+                """
+                import "hash"
+                import "pe"
+                rule FirstRule { condition: true }
+                """.trimIndent()
+            )
+        }
+        val file2 = File(tempFolder.root, "eicar_and_mobile.yar").apply {
+            writeText(
+                """
+                import "pe"
+                import "math"
+                rule EICAR_Virus_Test_Sample { condition: false }
+                """.trimIndent()
+            )
+        }
+
+        val combined = YaraXNativeBridge.buildCombinedRulesSource(listOf(file1, file2))
+        val firstRuleIdx = combined.indexOf("rule FirstRule")
+        assertTrue(combined.indexOf("""import "hash"""") in 0 until firstRuleIdx)
+        assertTrue(combined.indexOf("""import "pe"""") in 0 until firstRuleIdx)
+        assertTrue(combined.indexOf("""import "math"""") in 0 until firstRuleIdx)
+        assertEquals(1, Regex("""import "pe"""").findAll(combined).count())
+        assertTrue(combined.contains("rule EICAR_Virus_Test_Sample"))
+    }
+
+    @Test
+    fun selfAppExclusion_protectsAegisGuardApkAndInternalFilesWithoutBlockingHealthCheck() {
+        val selfPkg = "com.aistudio.aegisguard.krtvqp"
+        val sources = setOf("/data/app/~~abc/com.aistudio.aegisguard.krtvqp-1/base.apk")
+        val internals = setOf("/data/user/0/$selfPkg/files", "/data/user/0/$selfPkg/cache")
+
+        assertTrue(
+            ThreatClassifier.isSelfAppOrFileDecision(
+                selfPackageName = selfPkg,
+                targetPackageName = selfPkg,
+                filePath = "/storage/emulated/0/Download/AegisGuard-release.apk",
+                selfSourceDirs = sources,
+                selfInternalDirs = internals
+            )
+        )
+        assertTrue(
+            ThreatClassifier.isSelfAppOrFileDecision(
+                selfPackageName = selfPkg,
+                targetPackageName = null,
+                filePath = "/data/app/~~abc/com.aistudio.aegisguard.krtvqp-1/base.apk",
+                selfSourceDirs = sources,
+                selfInternalDirs = internals
+            )
+        )
+        assertTrue(
+            ThreatClassifier.isSelfAppOrFileDecision(
+                selfPackageName = selfPkg,
+                targetPackageName = null,
+                filePath = "/data/user/0/$selfPkg/files/customrules/eicar_and_mobile.yar",
+                selfSourceDirs = sources,
+                selfInternalDirs = internals
+            )
+        )
+        assertTrue(
+            ThreatClassifier.isSelfAppOrFileDecision(
+                selfPackageName = selfPkg,
+                targetPackageName = null,
+                filePath = "/storage/emulated/0/Android/data/$selfPkg/files/test.yar",
+                selfSourceDirs = sources,
+                selfInternalDirs = internals
+            )
+        )
+        // Health check sample and in-flight snapshots must still be scanned.
+        assertFalse(
+            ThreatClassifier.isSelfAppOrFileDecision(
+                selfPackageName = selfPkg,
+                targetPackageName = null,
+                filePath = "/data/user/0/$selfPkg/cache/verification_sample/engine_health_check.txt",
+                selfSourceDirs = sources,
+                selfInternalDirs = internals
+            )
+        )
+        assertFalse(
+            ThreatClassifier.isSelfAppOrFileDecision(
+                selfPackageName = selfPkg,
+                targetPackageName = null,
+                filePath = "/data/user/0/$selfPkg/cache/inflight_snap_12345.bin",
+                selfSourceDirs = sources,
+                selfInternalDirs = internals
+            )
+        )
+        // External user files (e.g., eicar.txt in Downloads) must NOT be excluded.
+        assertFalse(
+            ThreatClassifier.isSelfAppOrFileDecision(
+                selfPackageName = selfPkg,
+                targetPackageName = null,
+                filePath = "/storage/emulated/0/Download/eicar.txt",
+                selfSourceDirs = sources,
+                selfInternalDirs = internals
+            )
+        )
     }
 }

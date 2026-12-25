@@ -135,14 +135,19 @@ object YaraXNativeBridge {
                             -1
                         }
                     } else {
-                        val combinedSource = buildCombinedRulesSource(ruleFiles)
-                        val result = nativeCompileRulesToFile(combinedSource, yarcCacheFile.absolutePath)
-                        if (result.startsWith("OK:")) {
-                            lastCompileError = null
-                            parseOkRuleCount(result)
-                        } else {
-                            lastCompileError = result.removePrefix("ERR:").ifBlank { "YARA-X compilation failed." }
-                            -1
+                        val tempCombined = File(yarcCacheFile.parentFile ?: rulesDir, ".combined_rules.tmp.yar")
+                        try {
+                            writeCombinedRulesFile(ruleFiles, tempCombined)
+                            val result = nativeCompileYarFileToYarc(tempCombined.absolutePath, yarcCacheFile.absolutePath)
+                            if (result.startsWith("OK:")) {
+                                lastCompileError = null
+                                parseOkRuleCount(result)
+                            } else {
+                                lastCompileError = result.removePrefix("ERR:").ifBlank { "YARA-X compilation failed." }
+                                -1
+                            }
+                        } finally {
+                            tempCombined.delete()
                         }
                     }
                 } catch (t: Throwable) {
@@ -260,13 +265,88 @@ object YaraXNativeBridge {
         return result.removePrefix("OK:").toIntOrNull()?.takeIf { it > 0 } ?: -1
     }
 
-    private fun buildCombinedRulesSource(files: List<File>): String {
-        val sb = StringBuilder()
+    internal fun buildCombinedRulesSource(files: List<File>): String {
+        val imports = LinkedHashSet<String>()
+        val bodyBuilder = StringBuilder()
+        val importLineRegex = Regex("""^\s*import\s+"([^"]+)"\s*$""")
+
         for (file in files) {
-            sb.append("// === FILE: ").append(file.name).append(" ===\n")
-            sb.append(file.readText(Charsets.UTF_8)).append("\n\n")
+            bodyBuilder.append("// === FILE: ").append(file.name).append(" ===\n")
+            file.useLines(Charsets.UTF_8) { lines ->
+                for (line in lines) {
+                    val match = importLineRegex.matchEntire(line)
+                    if (match != null) {
+                        val moduleName = match.groupValues[1]
+                        imports.add("""import "$moduleName"""")
+                    } else {
+                        bodyBuilder.append(line).append('\n')
+                    }
+                }
+            }
+            bodyBuilder.append('\n')
         }
-        return sb.toString()
+
+        val combined = StringBuilder()
+        for (imp in imports) {
+            combined.append(imp).append('\n')
+        }
+        if (imports.isNotEmpty()) {
+            combined.append('\n')
+        }
+        combined.append(bodyBuilder)
+        return combined.toString()
+    }
+
+    private fun writeCombinedRulesFile(files: List<File>, outFile: File) {
+        val imports = LinkedHashSet<String>()
+        val importLineRegex = Regex("""^\s*import\s+"([^"]+)"\s*$""")
+
+        // Pass 1: collect and deduplicate top-level imports across all files.
+        for (file in files) {
+            file.bufferedReader(Charsets.UTF_8, 32_768).use { reader ->
+                var line = reader.readLine()
+                while (line != null) {
+                    val trimmed = line.trimStart()
+                    if (trimmed.startsWith("import")) {
+                        val match = importLineRegex.matchEntire(line)
+                        if (match != null) {
+                            imports.add("""import "${match.groupValues[1]}"""")
+                        }
+                    }
+                    line = reader.readLine()
+                }
+            }
+        }
+
+        // Pass 2: stream hoisted imports followed by every file's body directly to disk.
+        outFile.bufferedWriter(Charsets.UTF_8, 32_768).use { writer ->
+            for (imp in imports) {
+                writer.write(imp)
+                writer.newLine()
+            }
+            if (imports.isNotEmpty()) {
+                writer.newLine()
+            }
+            for (file in files) {
+                writer.write("// === FILE: ")
+                writer.write(file.name)
+                writer.write(" ===")
+                writer.newLine()
+                file.bufferedReader(Charsets.UTF_8, 32_768).use { reader ->
+                    var line = reader.readLine()
+                    while (line != null) {
+                        val trimmed = line.trimStart()
+                        val isImport = trimmed.startsWith("import") && importLineRegex.matches(line)
+                        if (!isImport) {
+                            writer.write(line)
+                            writer.newLine()
+                        }
+                        line = reader.readLine()
+                    }
+                }
+                writer.newLine()
+            }
+        }
     }
 
     private fun parseRawMatches(raw: Array<String>): List<NativeYaraMatch> {

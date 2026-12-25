@@ -103,7 +103,7 @@ object SignatureDatabaseParser {
      */
     fun inspectLocalDatabase(rulesDir: File): DatabaseStatus {
         val ruleFiles = RuntimeAssetsManager.getAllRuleFiles(rulesDir)
-        val cachedPrimaryCount = if (ruleFiles.size == 1 && ruleFiles[0].name == RuntimeAssetsManager.CUSTOM_RULES_FILE_NAME) {
+        val cachedPrimaryCount = if (ruleFiles.any { it.name == RuntimeAssetsManager.CUSTOM_RULES_FILE_NAME }) {
             readCachedRuleCount(rulesDir)
         } else {
             null

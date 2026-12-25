@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -11,518 +12,355 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.Settings
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.CloudDownload
-import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.outlined.Security
-import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.CloudDownload
-import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.UploadFile
-import androidx.compose.material.icons.rounded.WarningAmber
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.Icon
-import androidx.compose.material3.LoadingIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationRail
-import androidx.compose.material3.NavigationRailItem
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.example.data.ThemeMode
+import com.example.engine.RuntimeAssetsManager
 import com.example.engine.ScanMode
-import com.example.engine.ScanProgressState
-import com.example.ui.ActivitySubTab
 import com.example.ui.AntivirusViewModel
-import com.example.ui.AppDestination
-import com.example.ui.screens.ActiveScanScreen
-import com.example.ui.screens.ActivityScreen
-import com.example.ui.screens.DatabaseScreen
-import com.example.ui.screens.HomeScreen
-import com.example.ui.screens.SettingsScreen
-import com.example.ui.screens.ThreatRemovalConfirmationDialog
-import com.example.ui.theme.AegisGuardTheme
-import com.example.ui.theme.LocalSecurityColors
+import com.example.ui.ComposeFallbackHost
+import com.example.ui.RustUiBridge
+import com.example.ui.RustUiSurfaceView
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
 import java.io.File
 
+/**
+ * Thin Android OS host activity for AegisGuard.
+ *
+ * The entire user interface is built and rendered natively in Rust (`libaegis_ui.so`)
+ * using `egui 0.38` + `MasterKPG/rust-glass` v0.4.0 Liquid Glass WGSL shaders over `wgpu 30`.
+ * Kotlin handles strictly Android OS lifecycle, background services, permissions, SAF pickers,
+ * Room/DataStore state emission, and VirusTotal YARA-X native engine invocation.
+ */
 class MainActivity : ComponentActivity() {
 
     private val viewModel: AntivirusViewModel by viewModels()
+    private lateinit var rustSurfaceView: RustUiSurfaceView
+
+    private val hasNotifPermissionFlow = MutableStateFlow(true)
+    private var hasAutoPromptedStorage = false
+
+    private val notificationPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasNotifPermissionFlow.value = granted
+        viewModel.refreshEnvironmentAndDatabase()
+    }
+
+    private val dbImportLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) viewModel.importLocalDatabase(uri)
+    }
+
+    private val customFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri: Uri? ->
+        if (treeUri != null) {
+            runCatching {
+                val resolved = resolveTreeUriToFile(treeUri)
+                when {
+                    resolved == null -> {
+                        viewModel.showMessage("Could not access that folder. Choose a folder inside internal storage.")
+                    }
+                    !resolved.exists() || !resolved.isDirectory -> {
+                        viewModel.showMessage("Selected location is not an accessible folder.")
+                    }
+                    !resolved.canRead() -> {
+                        viewModel.showMessage("Grant All Files Access to scan this folder.")
+                    }
+                    else -> {
+                        viewModel.selectScanMode(ScanMode.CUSTOM)
+                        viewModel.startScan(ScanMode.CUSTOM, customDir = resolved)
+                    }
+                }
+            }.onFailure { err ->
+                viewModel.showMessage("Unable to open selected folder: ${err.message ?: "Access denied"}")
+            }
+        }
+    }
+
+    private val uninstallLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        viewModel.refreshEnvironmentAndDatabase()
+    }
+
+    private val actionCallbacks = object : RustUiBridge.ActionCallbacks {
+        override fun onPickCustomFolder() {
+            runCatching { customFolderLauncher.launch(null) }
+                .onFailure { viewModel.showMessage("No folder picker available on this device.") }
+        }
+
+        override fun onImportRules() {
+            runCatching { dbImportLauncher.launch(arrayOf("*/*")) }
+                .onFailure { viewModel.showMessage("No document picker available on this device.") }
+        }
+
+        override fun onRequestStorage() {
+            requestStorageAccess()
+        }
+
+        override fun onRequestNotifications() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+
+        override fun onRequestBattery() {
+            requestBatteryExemption()
+        }
+
+        override fun onRequestOverlay() {
+            requestOverlayPermission()
+        }
+
+        override fun onLaunchUninstall(intent: Intent) {
+            runCatching { uninstallLauncher.launch(intent) }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        setContent {
-            val settings by viewModel.settings.collectAsStateWithLifecycle()
-            val darkTheme = when (settings.themeMode) {
-                ThemeMode.DARK -> true
-                ThemeMode.LIGHT -> false
-                ThemeMode.SYSTEM -> isSystemInDarkTheme()
+        hasAutoPromptedStorage = savedInstanceState?.getBoolean(KEY_AUTO_PROMPTED_STORAGE, false) ?: false
+        hasNotifPermissionFlow.value = checkNotificationPermission()
+
+        if (RustUiBridge.isNativeLoaded) {
+            rustSurfaceView = RustUiSurfaceView(this) { actionJson ->
+                RustUiBridge.dispatchAction(actionJson, viewModel, actionCallbacks)
             }
-            AegisGuardTheme(
-                darkTheme = darkTheme,
-                dynamicColor = settings.dynamicWallpaperColors
-            ) {
-                AegisGuardRoot(viewModel = viewModel)
+            setContentView(rustSurfaceView)
+
+            onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (!rustSurfaceView.handleBackPressed()) {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                        isEnabled = true
+                    }
+                }
+            })
+
+            observeStateForRustUi()
+        } else {
+            observeAutoStoragePrompt()
+            setContent {
+                val hasNotif by hasNotifPermissionFlow.collectAsStateWithLifecycle()
+                ComposeFallbackHost(
+                    viewModel = viewModel,
+                    hasNotificationPermission = hasNotif,
+                    onPickCustomFolder = actionCallbacks::onPickCustomFolder,
+                    onImportRules = actionCallbacks::onImportRules,
+                    onRequestStorage = actionCallbacks::onRequestStorage,
+                    onRequestNotifications = actionCallbacks::onRequestNotifications,
+                    onRequestBattery = actionCallbacks::onRequestBattery,
+                    onRequestOverlay = actionCallbacks::onRequestOverlay,
+                    onLaunchUninstall = actionCallbacks::onLaunchUninstall
+                )
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_AUTO_PROMPTED_STORAGE, hasAutoPromptedStorage)
     }
 
     override fun onResume() {
         super.onResume()
+        hasNotifPermissionFlow.value = checkNotificationPermission()
         viewModel.refreshEnvironmentAndDatabase()
     }
-}
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
-@Composable
-private fun AegisGuardRoot(viewModel: AntivirusViewModel) {
-    val context = LocalContext.current
-    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val latestScan by viewModel.latestScan.collectAsStateWithLifecycle()
-    val scanHistory by viewModel.scanHistory.collectAsStateWithLifecycle()
-    val activeThreats by viewModel.activeThreats.collectAsStateWithLifecycle()
-    val quarantineItems by viewModel.quarantineItems.collectAsStateWithLifecycle()
-    val cachedCleanCount by viewModel.cachedCleanCount.collectAsStateWithLifecycle()
-    val honeypotIncidents by viewModel.honeypotIncidents.collectAsStateWithLifecycle()
-
-    val snackbarHostState = remember { SnackbarHostState() }
-
-    var hasNotifPermission by remember {
-        mutableStateOf(
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-            } else true
-        )
+    override fun onDestroy() {
+        if (::rustSurfaceView.isInitialized) {
+            rustSurfaceView.release()
+        }
+        super.onDestroy()
     }
 
-    val notificationPermLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted -> hasNotifPermission = granted }
-
-    val dbImportLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? -> if (uri != null) viewModel.importLocalDatabase(uri) }
-
-    val customFolderLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree()
-    ) { treeUri: Uri? ->
-        if (treeUri != null) {
-            val resolved = resolveTreeUriToFile(treeUri)
-            if (resolved != null && resolved.exists()) {
-                viewModel.selectScanMode(ScanMode.CUSTOM)
-                viewModel.startScan(ScanMode.CUSTOM, customDir = resolved)
-            } else {
-                viewModel.startScan(ScanMode.QUICK)
+    private fun observeAutoStoragePrompt() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.uiState.collect { state ->
+                    if (!state.isCheckingInitialRules && !hasAutoPromptedStorage) {
+                        hasAutoPromptedStorage = true
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                            !RuntimeAssetsManager.hasAllFilesAccess()
+                        ) {
+                            requestStorageAccess()
+                        }
+                    }
+                }
             }
         }
     }
 
-    val uninstallLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { viewModel.refreshEnvironmentAndDatabase() }
+    private fun observeStateForRustUi() {
+        val coreFlow = combine(
+            viewModel.uiState,
+            viewModel.settings,
+            viewModel.latestScan,
+            viewModel.scanHistory
+        ) { uiState, settings, latest, history ->
+            CoreBundle(uiState, settings, latest, history)
+        }
+        val listFlow = combine(
+            viewModel.activeThreats,
+            viewModel.quarantineItems,
+            viewModel.honeypotIncidents,
+            viewModel.cachedCleanCount,
+            hasNotifPermissionFlow
+        ) { threats, quarantine, incidents, cachedCount, hasNotif ->
+            ListBundle(threats, quarantine, incidents, cachedCount, hasNotif)
+        }
 
-    val requestStorageAccess: () -> Unit = {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                combine(coreFlow, listFlow) { core, lists -> core to lists }
+                    .collect { (core, lists) ->
+                        if (!core.uiState.isCheckingInitialRules && !hasAutoPromptedStorage) {
+                            hasAutoPromptedStorage = true
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                                !RuntimeAssetsManager.hasAllFilesAccess()
+                            ) {
+                                requestStorageAccess()
+                            }
+                        }
+
+                        val systemDark = (resources.configuration.uiMode and
+                            Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+                        val isDark = when (core.settings.themeMode) {
+                            ThemeMode.DARK -> true
+                            ThemeMode.LIGHT -> false
+                            ThemeMode.SYSTEM -> systemDark
+                        }
+
+                        val json = RustUiBridge.serializeState(
+                            uiState = core.uiState,
+                            settings = core.settings,
+                            latestScan = core.latestScan,
+                            history = core.history,
+                            threats = lists.threats,
+                            quarantine = lists.quarantine,
+                            honeypotIncidents = lists.incidents,
+                            cachedCleanCount = lists.cachedCount,
+                            hasNotificationPermission = lists.hasNotif,
+                            isDark = isDark
+                        )
+                        rustSurfaceView.updateStateJson(json)
+                    }
+            }
+        }
+    }
+
+    private fun checkNotificationPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    private fun requestStorageAccess() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val intent = Intent(
                 Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                Uri.parse("package:${context.packageName}")
+                Uri.parse("package:$packageName")
             )
-            runCatching { context.startActivity(intent) }.onFailure {
-                runCatching { context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
+            runCatching { startActivity(intent) }.onFailure {
+                runCatching { startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
             }
         }
     }
 
     @SuppressLint("BatteryLife")
-    val requestBatteryExemption: () -> Unit = {
+    private fun requestBatteryExemption() {
         val intent = Intent(
             Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-            Uri.parse("package:${context.packageName}")
+            Uri.parse("package:$packageName")
         )
-        runCatching { context.startActivity(intent) }.onFailure {
-            runCatching { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+        runCatching { startActivity(intent) }.onFailure {
+            runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
         }
     }
 
-    val requestOverlayPermission: () -> Unit = {
+    private fun requestOverlayPermission() {
         val intent = Intent(
             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-            Uri.parse("package:${context.packageName}")
+            Uri.parse("package:$packageName")
         )
-        runCatching { context.startActivity(intent) }
+        runCatching { startActivity(intent) }
     }
 
-    LaunchedEffect(uiState.statusSnackbar) {
-        val msg = uiState.statusSnackbar ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(msg)
-        viewModel.consumeSnackbar()
-    }
+    private data class CoreBundle(
+        val uiState: com.example.ui.AntivirusUiState,
+        val settings: com.example.data.ProtectionSettings,
+        val latestScan: com.example.data.ScanHistoryEntity?,
+        val history: List<com.example.data.ScanHistoryEntity>
+    )
 
-    val isScanning = uiState.scanProgress !is ScanProgressState.Idle
+    private data class ListBundle(
+        val threats: List<com.example.data.ThreatEntity>,
+        val quarantine: List<com.example.data.QuarantineEntity>,
+        val incidents: List<com.example.data.HoneypotIncidentEntity>,
+        val cachedCount: Int,
+        val hasNotif: Boolean
+    )
 
-    if (uiState.isCheckingInitialRules) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = MaterialTheme.colorScheme.background
-        ) {
-            androidx.compose.foundation.layout.Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    LoadingIndicator()
-                    Spacer(modifier = Modifier.height(14.dp))
-                    Text(
-                        text = "Loading built-in YARA-Forge Core rules…",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-    } else {
-        BackHandler(enabled = !isScanning && uiState.currentDestination != AppDestination.PROTECT) {
-            viewModel.navigateTo(AppDestination.PROTECT)
-        }
-
-        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val useRail = maxWidth >= 600.dp
-
-            Scaffold(
-                contentWindowInsets = WindowInsets.safeDrawing,
-                snackbarHost = { SnackbarHost(snackbarHostState) },
-                bottomBar = {
-                    if (!useRail && !isScanning) {
-                        NavigationBar {
-                            AppDestination.entries.forEach { dest ->
-                                val selected = uiState.currentDestination == dest
-                                NavigationBarItem(
-                                    selected = selected,
-                                    onClick = { viewModel.navigateTo(dest) },
-                                    icon = { DestinationIcon(dest, selected, activeThreats.size) },
-                                    label = { Text(dest.label) },
-                                    modifier = Modifier.testTag("nav_${dest.name.lowercase()}")
-                                )
-                            }
-                        }
-                    }
-                }
-            ) { innerPadding ->
-                Row(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-                    if (useRail && !isScanning) {
-                        NavigationRail {
-                            Spacer(modifier = Modifier.weight(0.5f))
-                            AppDestination.entries.forEach { dest ->
-                                val selected = uiState.currentDestination == dest
-                                NavigationRailItem(
-                                    selected = selected,
-                                    onClick = { viewModel.navigateTo(dest) },
-                                    icon = { DestinationIcon(dest, selected, activeThreats.size) },
-                                    label = { Text(dest.label) },
-                                    modifier = Modifier.testTag("rail_${dest.name.lowercase()}")
-                                )
-                            }
-                            Spacer(modifier = Modifier.weight(1f))
-                        }
-                    }
-
-                if (isScanning) {
-                    ActiveScanScreen(
-                        state = uiState.scanProgress,
-                        onStopScan = { viewModel.cancelActiveScan() },
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    AnimatedContent(
-                        targetState = uiState.currentDestination,
-                        label = "destination_switch",
-                        modifier = Modifier.fillMaxSize()
-                    ) { dest ->
-                        when (dest) {
-                            AppDestination.PROTECT -> HomeScreen(
-                                uiState = uiState,
-                                settings = settings,
-                                latestScan = latestScan,
-                                activeThreatsCount = activeThreats.size,
-                                quarantineCount = quarantineItems.size,
-                                onSelectMode = { viewModel.selectScanMode(it) },
-                                onScanNow = { viewModel.startScan() },
-                                onForceFullRescan = { viewModel.startScan(forceFullRescan = true) },
-                                onOpenDatabase = { viewModel.navigateTo(AppDestination.DATABASE) },
-                                onOpenThreats = { viewModel.openActivityTab(ActivitySubTab.THREATS) },
-                                onOpenActivityTab = { viewModel.openActivityTab(it) },
-                                onRequestBatteryExemption = requestBatteryExemption,
-                                onRequestOverlayPermission = requestOverlayPermission,
-                                onPickCustomFolder = { customFolderLauncher.launch(null) }
-                            )
-                            AppDestination.ACTIVITY -> ActivityScreen(
-                                uiState = uiState,
-                                activeThreats = activeThreats,
-                                scanHistory = scanHistory,
-                                quarantineItems = quarantineItems,
-                                onSelectSubTab = { viewModel.openActivityTab(it) },
-                                onToggleThreat = { viewModel.toggleThreatSelection(it) },
-                                onSelectAllThreats = { viewModel.selectAllThreats(activeThreats) },
-                                onClearSelection = { viewModel.clearThreatSelection() },
-                                onRemoveThreatsClick = { viewModel.openRemovalConfirmation() },
-                                onIgnoreThreat = { viewModel.ignoreThreat(it) },
-                                onRestoreQuarantine = { viewModel.restoreQuarantineItem(it) },
-                                onDeleteQuarantine = { viewModel.deleteQuarantineItem(it) },
-                                onClearHistory = { viewModel.clearScanHistory() }
-                            )
-                            AppDestination.DATABASE -> DatabaseScreen(
-                                uiState = uiState,
-                                settings = settings,
-                                onUpdateNow = { viewModel.restoreBundledCoreRules() },
-                                onImportLocalDb = { dbImportLauncher.launch(arrayOf("*/*")) },
-                                onRemoveCustomRules = { viewModel.removeCustomRules() },
-                                onToggleAutoUpdate = { viewModel.setAutoUpdate(it) },
-                                onToggleWifiOnly = { viewModel.setWifiOnly(it) },
-                                onRunVerificationTest = { viewModel.runEicarVerificationTest() },
-                                onRemoveVerificationSample = { viewModel.cleanupEicarSample() }
-                            )
-                            AppDestination.SETTINGS -> SettingsScreen(
-                                uiState = uiState,
-                                settings = settings,
-                                cachedCleanCount = cachedCleanCount,
-                                honeypotIncidents = honeypotIncidents,
-                                hasNotificationPermission = hasNotifPermission,
-                                onToggleBackgroundMonitor = { viewModel.setBackgroundMonitor(it) },
-                                onToggleInFlightGuard = { viewModel.setInFlightDownloadGuard(it) },
-                                onToggleHoneypot = { viewModel.setHoneypotEnabled(it) },
-                                onVerifyRepairHoneypots = { viewModel.verifyAndRepairHoneypots() },
-                                onClearHoneypotIncidents = { viewModel.clearHoneypotIncidents() },
-                                onToggleOverlayAlerts = { viewModel.setOverlayAlerts(it) },
-                                onToggleScanOnInstall = { viewModel.setScanOnInstall(it) },
-                                onToggleScanArchives = { viewModel.setScanArchives(it) },
-                                onToggleDetectPua = { viewModel.setDetectPua(it) },
-                                onToggleFastScan = { viewModel.setFastScan(it) },
-                                onClearCleanCache = { viewModel.clearCleanCache() },
-                                onToggleUseShizuku = { viewModel.setUseShizuku(it) },
-                                onRequestShizukuPermission = { viewModel.requestShizukuPermission() },
-                                onToggleUseRoot = { viewModel.setUseRoot(it) },
-                                onToggleDynamicColors = { viewModel.setDynamicWallpaperColors(it) },
-                                onSelectTheme = { viewModel.setThemeMode(it) },
-                                onRequestBatteryExemption = requestBatteryExemption,
-                                onRequestOverlayPermission = requestOverlayPermission,
-                                onRequestStorageAccess = requestStorageAccess,
-                                onRequestNotifications = {
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                        notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                    }
-                                },
-                                onPreviewCleanPopup = { viewModel.previewCleanOverlay() },
-                                onPreviewMalwareOverlay = { viewModel.previewMalwareOverlay() },
-                                onImportLocalRules = { dbImportLauncher.launch(arrayOf("*/*")) },
-                                onClearCustomRules = { viewModel.removeCustomRules() },
-                                onOpenLicenses = { viewModel.openOpenSourceLicenses() },
-                                onCloseLicenses = { viewModel.closeOpenSourceLicenses() }
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-    }
-
-    if (uiState.showRemovalConfirmSheet) {
-        val diag = uiState.diagnostics
-        val canElevate = (settings.useRootIfAvailable && diag?.rootAvailable == true) ||
-            (settings.useShizukuIfAvailable && diag?.shizukuGranted == true)
-        val channelLabel = if (settings.useRootIfAvailable && diag?.rootAvailable == true) "Root" else "Shizuku"
-
-        ThreatRemovalConfirmationDialog(
-            threats = activeThreats,
-            selectedIds = uiState.selectedThreatIds,
-            canElevateWithShizukuOrRoot = canElevate,
-            elevatedChannelLabel = channelLabel,
-            onToggleThreat = { viewModel.toggleThreatSelection(it) },
-            onSelectAll = { viewModel.selectAllThreats(activeThreats) },
-            onClearSelection = { viewModel.clearThreatSelection() },
-            onDismiss = { viewModel.dismissRemovalConfirmation() },
-            onConfirm = { quarantine, elevated ->
-                viewModel.confirmRemoveSelected(
-                    quarantineFiles = quarantine,
-                    useElevatedRemoval = elevated,
-                    launchUninstall = { intent -> runCatching { uninstallLauncher.launch(intent) } }
-                )
-            }
-        )
-    }
-
-    uiState.removalSummary?.let { summary ->
-        val sec = LocalSecurityColors.current
-        AlertDialog(
-            onDismissRequest = { viewModel.dismissRemovalSummary() },
-            icon = {
-                Icon(
-                    imageVector = if (summary.allSucceeded) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
-                    contentDescription = null,
-                    tint = if (summary.allSucceeded) sec.safe else sec.warning
-                )
-            },
-            title = { Text(summary.title) },
-            text = {
-                Text(
-                    text = summary.messages.joinToString("\n\n"),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            },
-            confirmButton = {
-                Button(shapes = com.example.ui.components.expressiveButtonShapes(), onClick = { viewModel.dismissRemovalSummary() }) {
-                    Text("Done")
-                }
-            }
-        )
-    }
-
-
-
-    uiState.rulesImportErrorDetail?.let { errorDetail ->
-        val sec = LocalSecurityColors.current
-        AlertDialog(
-            onDismissRequest = { viewModel.dismissRulesImportError() },
-            icon = {
-                Icon(
-                    imageVector = Icons.Rounded.ErrorOutline,
-                    contentDescription = null,
-                    tint = sec.threat
-                )
-            },
-            title = { Text(uiState.rulesImportErrorTitle ?: "YARA-X Rules Error") },
-            text = {
-                Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "VirusTotal YARA-X rejected the selected file. Existing rules in /files/customrules/ were left untouched.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 64.dp, max = 220.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        color = sec.threatContainer
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .padding(12.dp)
-                                .verticalScroll(rememberScrollState())
-                        ) {
-                            Text(
-                                text = errorDetail,
-                                style = MaterialTheme.typography.bodySmall.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Medium
-                                ),
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.testTag("yara_error_detail_text")
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    shapes = com.example.ui.components.expressiveButtonShapes(),
-                    onClick = {
-                        viewModel.dismissRulesImportError()
-                        dbImportLauncher.launch(arrayOf("*/*"))
-                    }
-                ) {
-                    Text("Choose Another File")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { viewModel.dismissRulesImportError() }) {
-                    Text("Close")
-                }
-            }
-        )
-    }
-}
-
-@Composable
-private fun DestinationIcon(destination: AppDestination, selected: Boolean, threatCount: Int) {
-    val icon = when (destination) {
-        AppDestination.PROTECT -> if (selected) Icons.Rounded.Security else Icons.Outlined.Security
-        AppDestination.ACTIVITY -> if (selected) Icons.Rounded.History else Icons.Outlined.History
-        AppDestination.DATABASE -> if (selected) Icons.Rounded.CloudDownload else Icons.Outlined.CloudDownload
-        AppDestination.SETTINGS -> if (selected) Icons.Rounded.Settings else Icons.Outlined.Settings
-    }
-    if (destination == AppDestination.ACTIVITY && threatCount > 0) {
-        BadgedBox(badge = { Badge { Text(threatCount.coerceAtMost(99).toString()) } }) {
-            Icon(icon, contentDescription = destination.label)
-        }
-    } else {
-        Icon(icon, contentDescription = destination.label)
+    companion object {
+        private const val KEY_AUTO_PROMPTED_STORAGE = "auto_prompted_storage"
     }
 }
 
 private fun resolveTreeUriToFile(treeUri: Uri): File? {
     return runCatching {
-        val docId = DocumentsContract.getTreeDocumentId(treeUri)
-        val parts = docId.split(":")
-        val type = parts.getOrNull(0) ?: return null
-        val relPath = parts.getOrNull(1).orEmpty()
-        if (type.equals("primary", ignoreCase = true)) {
-            val base = Environment.getExternalStorageDirectory()
-            if (relPath.isBlank()) base else File(base, relPath)
-        } else null
+        val docId = DocumentsContract.getTreeDocumentId(treeUri) ?: return@runCatching null
+        val authority = treeUri.authority.orEmpty()
+        when {
+            docId.startsWith("raw:", ignoreCase = true) -> {
+                val rawPath = docId.substringAfter(":")
+                if (rawPath.isNotBlank()) File(rawPath) else null
+            }
+            authority.equals("com.android.providers.downloads.documents", ignoreCase = true) -> {
+                when {
+                    docId.equals("downloads", ignoreCase = true) ->
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    else -> null
+                }
+            }
+            else -> {
+                val sep = docId.indexOf(':')
+                if (sep <= 0) return@runCatching null
+                val type = docId.substring(0, sep)
+                val relPath = docId.substring(sep + 1)
+                when {
+                    type.equals("primary", ignoreCase = true) -> {
+                        val base = Environment.getExternalStorageDirectory()
+                        if (relPath.isBlank()) base else File(base, relPath)
+                    }
+                    type.equals("home", ignoreCase = true) -> {
+                        val docs = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+                        if (relPath.isBlank()) docs else File(docs, relPath)
+                    }
+                    else -> null
+                }
+            }
+        }
     }.getOrNull()
 }

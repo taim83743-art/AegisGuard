@@ -44,7 +44,25 @@ jobs:
         with:
           gradle-home-cache-cleanup: true
 
-      - name: Ensure Android SDK 37 and licenses are ready
+      - name: Set up Rust toolchain (stable >= 1.95 for egui 0.38 / wgpu 30)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache Rust cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/aegis_rust_ui/target
+          key: cargo-aegis-ui-${{ runner.os }}-${{ hashFiles('native/aegis_rust_ui/Cargo.toml', 'native/aegis_rust_ui/Cargo.lock') }}
+          restore-keys: cargo-aegis-ui-${{ runner.os }}-
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Ensure Android SDK 37, NDK, and licenses are ready
         shell: bash
         run: |
           set -euo pipefail
@@ -57,11 +75,37 @@ jobs:
             PACKAGES=()
             [ -d "$SDK_ROOT/platforms/android-37.0" ] || [ -d "$SDK_ROOT/platforms/android-37" ] || PACKAGES+=("platforms;android-37.0")
             [ -d "$SDK_ROOT/build-tools/37.0.0" ] || PACKAGES+=("build-tools;37.0.0")
+            if [ ! -d "$SDK_ROOT/ndk/27.2.12479018" ] && [ -z "$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -n 1)" ]; then
+              PACKAGES+=("ndk;27.2.12479018")
+            fi
             if [ "${#PACKAGES[@]}" -gt 0 ]; then
               echo "Installing Android SDK packages: ${PACKAGES[*]}"
-              "$SDKMANAGER" "${PACKAGES[@]}" "platform-tools" || "$SDKMANAGER" "platforms;android-37" "build-tools;37.0.0" "platform-tools" || true
+              "$SDKMANAGER" "${PACKAGES[@]}" "platform-tools" || "$SDKMANAGER" "platforms;android-37" "build-tools;37.0.0" "ndk;27.2.12479018" "platform-tools" || true
             fi
           fi
+          NDK_DIR="$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
+          test -n "$NDK_DIR" && test -d "$NDK_DIR"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "Using Android NDK: $NDK_DIR"
+
+      - name: Test & compile Rust egui + Liquid Glass UI (libaegis_ui.so)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo test --lib --manifest-path native/aegis_rust_ui/Cargo.toml
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/x86_64
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+          CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+          cargo ndk \
+            -t arm64-v8a \
+            -t x86_64 \
+            -P 24 \
+            -o app/src/main/jniLibs \
+            build --release --manifest-path native/aegis_rust_ui/Cargo.toml
+          test -s app/src/main/jniLibs/arm64-v8a/libaegis_ui.so
+          test -s app/src/main/jniLibs/x86_64/libaegis_ui.so
+          ls -lh app/src/main/jniLibs/arm64-v8a/libaegis_ui.so app/src/main/jniLibs/x86_64/libaegis_ui.so
 
       - name: Ensure Gradle wrapper is executable
         run: chmod +x ./gradlew
@@ -135,12 +179,20 @@ jobs:
               names = zf.namelist()
           assert "lib/arm64-v8a/libaegis_yarax.so" in names, "Missing arm64-v8a libaegis_yarax.so"
           assert "lib/x86_64/libaegis_yarax.so" in names, "Missing x86_64 libaegis_yarax.so"
+          assert "lib/arm64-v8a/libaegis_ui.so" in names, "Missing arm64-v8a libaegis_ui.so"
+          assert "lib/x86_64/libaegis_ui.so" in names, "Missing x86_64 libaegis_ui.so"
           bundled_core = "assets/customrules/custom_rules.yar"
+          bundled_extra = "assets/customrules/eicar_and_mobile.yar"
           assert bundled_core in names, f"Missing bundled rules: {bundled_core}"
+          assert bundled_extra in names, f"Missing secondary bundled rules: {bundled_extra}"
           with zipfile.ZipFile(apk_path) as zf:
-              info = zf.getinfo(bundled_core)
-          assert info.file_size > 1_000_000, f"Bundled rules unexpectedly small: {info.file_size} bytes"
-          print(f"Verified Release APK ({apk_path}): native YARA-X ABIs present, bundled YARA-Forge Core rules = {info.file_size} bytes.")
+              core_info = zf.getinfo(bundled_core)
+              extra_info = zf.getinfo(bundled_extra)
+              extra_text = zf.read(bundled_extra).decode("utf-8")
+          assert core_info.file_size > 1_000_000, f"Bundled core rules unexpectedly small: {core_info.file_size} bytes"
+          assert extra_info.file_size > 500, f"Secondary bundled rules unexpectedly small: {extra_info.file_size} bytes"
+          assert "EICAR_Virus_Test_Sample" in extra_text, "Missing EICAR_Virus_Test_Sample rule in secondary ruleset"
+          print(f"Verified Release APK ({apk_path}): native YARA-X & Rust UI ABIs present, core={core_info.file_size} bytes, extra={extra_info.file_size} bytes.")
           PY
           echo "APK_SRC=$APK_SRC" >> "$GITHUB_ENV"
 
@@ -151,7 +203,7 @@ jobs:
           set -euo pipefail
           VERSION_NAME="$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
           if [ -z "$VERSION_NAME" ]; then
-            VERSION_NAME="1.1.0"
+            VERSION_NAME="1.4.0"
           fi
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG_NAME="${GITHUB_REF#refs/tags/}"
@@ -195,12 +247,12 @@ jobs:
             dist/*.apk
             dist/*.sha256
           body: |
-            Automated Android Release APK for **AegisGuard** (sole VirusTotal YARA-X v1.25.0 native engine for `arm64-v8a` & `x86_64`).
+            Automated Android Release APK for **AegisGuard** (Rust `egui 0.38` + custom Android `wgpu 30` Liquid Glass WGSL shaders inspired by `MasterKPG/rust-glass` v0.4.0, VirusTotal YARA-X v1.25.0 native engine for `arm64-v8a` & `x86_64`).
 
-            ### What's New & Improvements in v1.2.0
-            - **Pre-Installed YARA-Forge Core Rules (Ready Out of the Box):** The full sanitized YARA-Forge Core pack (5,088 rules: 5,073 active + 15 unsupported `.NET` rules safely bypassed) is bundled directly inside the app and installed automatically on first launch—no downloads or manual imports required.
-            - **Removed 98% Hang & Emulator Crash:** Eliminated the startup download/import gate, removed eager multi-threaded native compilation on launch, fixed the regex loop/newline bug that disabled `import "hash"`, and enabled `largeHeap` for smooth performance on emulators and phones.
-            - **Instant Startup & 1-Tap Restore:** Startup reads cached rule metadata in under a millisecond and opens straight to the main protection screen. Users can restore the built-in Core pack offline at any time from the Rules tab.
+            ### What's New & Improvements in v1.4.0
+            - **Native Rust UI with `egui 0.38` & Liquid Glass Shaders:** Adds a native Rust `wgpu 30` renderer (`libaegis_ui.so`) implementing refractive Liquid Glass optics, 9-tap tent-filter mip blur, RGB chromatic dispersion, specular rim lighting, and touch glow in custom Android WGSL shaders inspired by `MasterKPG/rust-glass` v0.4.0 (with an automatic Compose fallback when `libaegis_ui.so` is absent).
+            - **Dual Bundled YARA-X Rulesets (5,094 rules):** Keeps both `custom_rules.yar` (YARA-Forge Core, 5,088 rules) and `eicar_and_mobile.yar` (6 additional YARA-X rules including `EICAR_Virus_Test_Sample` for `eicar.txt` / `X5O!P%@AP[4\PZX54(P^)7CC)7}H+H*`).
+            - **Complete Background Services Preserved:** Android host retains real-time download monitoring, ransomware canary honeypot, foreground scan service, Shizuku/Root remediation, Room/DataStore persistence, SAF folder picking, and auto All Files Access prompt on entry.
             - **Signing Mode:** `${{ steps.signing.outputs.signing_label }}`
             - **Commit:** `${{ github.sha }}`
             - **Checksum:** Included as `.sha256` alongside the APK.

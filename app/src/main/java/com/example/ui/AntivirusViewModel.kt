@@ -257,64 +257,74 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         scanJob = viewModelScope.launch(Dispatchers.IO) {
-            val currentSettings = prefsManager.settingsFlow.first()
-            _uiState.update {
-                it.copy(
-                    selectedScanMode = mode,
-                    lastCompletedResult = null,
-                    showingScanResultBanner = false,
-                    scanProgress = ScanProgressState.Preparing(mode, "Indexing accessible files and apps…")
-                )
-            }
-
-            ScanForegroundService.ensureChannels(context)
-            ScanForegroundService.updateStatus(context, "Preparing ${mode.label.lowercase()}…")
-
-            val plan = ScanPlanner.buildPlan(context, mode, customTargetDir = customDir)
-            val ignoredPaths = dao.getIgnoredPaths().toSet()
-
-            var lastNotifMs = 0L
-            val result = scannerEngine.scan(
-                mode = mode,
-                plan = plan,
-                ignoredPaths = ignoredPaths,
-                scanArchives = currentSettings.scanArchives,
-                detectPua = currentSettings.detectPua,
-                fastScan = currentSettings.fastScanEnabled && !forceFullRescan,
-                useRootIfAvailable = currentSettings.useRootIfAvailable,
-                onProgress = { progress ->
-                    _uiState.update { it.copy(scanProgress = progress) }
-                    val now = System.currentTimeMillis()
-                    if (progress is ScanProgressState.Scanning && now - lastNotifMs > 1200L) {
-                        lastNotifMs = now
-                        val done = progress.scannedFiles + progress.appsScanned
-                        val total = (progress.totalFiles + progress.totalApps).coerceAtLeast(1)
-                        ScanForegroundService.updateStatus(context, "Scanned $done of $total items · ${progress.threatsFound} threat(s)")
-                    }
+            try {
+                val currentSettings = prefsManager.settingsFlow.first()
+                _uiState.update {
+                    it.copy(
+                        selectedScanMode = mode,
+                        lastCompletedResult = null,
+                        showingScanResultBanner = false,
+                        scanProgress = ScanProgressState.Preparing(mode, "Indexing accessible files and apps…")
+                    )
                 }
-            )
 
-            ScanForegroundService.stop(context)
-            persistScanResult(result)
+                ScanForegroundService.ensureChannels(context)
+                ScanForegroundService.updateStatus(context, "Preparing ${mode.label.lowercase()}…")
 
-            val speedNote = if (result.cachedCleanCount > 0) " (${result.cachedCleanCount} verified unchanged skipped)" else ""
-            _uiState.update {
-                it.copy(
-                    scanProgress = ScanProgressState.Idle,
-                    lastCompletedResult = result,
-                    showingScanResultBanner = true,
-                    currentDestination = if (result.threats.isNotEmpty()) AppDestination.ACTIVITY else it.currentDestination,
-                    activitySubTab = if (result.threats.isNotEmpty()) ActivitySubTab.THREATS else it.activitySubTab,
-                    statusSnackbar = when (result.status) {
-                        ScanOutcome.CLEAN -> "Scan complete — clean$speedNote."
-                        ScanOutcome.THREATS_FOUND -> "${result.threats.size} threat(s) detected. Review and remove them."
-                        ScanOutcome.PARTIAL -> "Scan complete with ${result.inaccessibleCount} inaccessible item(s)."
-                        ScanOutcome.CANCELLED -> "Scan cancelled."
-                        ScanOutcome.ERROR -> result.errorMessage ?: "Scan could not complete."
+                val plan = ScanPlanner.buildPlan(context, mode, customTargetDir = customDir)
+                val ignoredPaths = dao.getIgnoredPaths().toSet()
+
+                var lastNotifMs = 0L
+                val result = scannerEngine.scan(
+                    mode = mode,
+                    plan = plan,
+                    ignoredPaths = ignoredPaths,
+                    scanArchives = currentSettings.scanArchives,
+                    detectPua = currentSettings.detectPua,
+                    fastScan = currentSettings.fastScanEnabled && !forceFullRescan,
+                    useRootIfAvailable = currentSettings.useRootIfAvailable,
+                    onProgress = { progress ->
+                        _uiState.update { it.copy(scanProgress = progress) }
+                        val now = System.currentTimeMillis()
+                        if (progress is ScanProgressState.Scanning && now - lastNotifMs > 1200L) {
+                            lastNotifMs = now
+                            val done = progress.scannedFiles + progress.appsScanned
+                            val total = (progress.totalFiles + progress.totalApps).coerceAtLeast(1)
+                            ScanForegroundService.updateStatus(context, "Scanned $done of $total items · ${progress.threatsFound} threat(s)")
+                        }
                     }
                 )
+
+                persistScanResult(result)
+
+                val speedNote = if (result.cachedCleanCount > 0) " (${result.cachedCleanCount} verified unchanged skipped)" else ""
+                _uiState.update {
+                    it.copy(
+                        scanProgress = ScanProgressState.Idle,
+                        lastCompletedResult = result,
+                        showingScanResultBanner = true,
+                        currentDestination = if (result.threats.isNotEmpty()) AppDestination.ACTIVITY else it.currentDestination,
+                        activitySubTab = if (result.threats.isNotEmpty()) ActivitySubTab.THREATS else it.activitySubTab,
+                        statusSnackbar = when (result.status) {
+                            ScanOutcome.CLEAN -> "Scan complete — clean$speedNote."
+                            ScanOutcome.THREATS_FOUND -> "${result.threats.size} threat(s) detected. Review and remove them."
+                            ScanOutcome.PARTIAL -> "Scan complete with ${result.inaccessibleCount} inaccessible item(s)."
+                            ScanOutcome.CANCELLED -> "Scan cancelled."
+                            ScanOutcome.ERROR -> result.errorMessage ?: "Scan could not complete."
+                        }
+                    )
+                }
+                refreshEnvironmentAndDatabase()
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        scanProgress = ScanProgressState.Idle,
+                        statusSnackbar = "Scan could not complete: ${t.message ?: t.javaClass.simpleName}"
+                    )
+                }
+            } finally {
+                ScanForegroundService.stop(context)
             }
-            refreshEnvironmentAndDatabase()
         }
     }
 
@@ -327,41 +337,52 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         scanJob = viewModelScope.launch(Dispatchers.IO) {
-            val sample = MalwareScannerEngine.createSelfCheckFile(context)
-            _uiState.update {
-                it.copy(
-                    eicarSampleActive = true,
-                    scanProgress = ScanProgressState.Preparing(ScanMode.CUSTOM, "Running YARA-X engine health check…")
+            try {
+                val sample = MalwareScannerEngine.createSelfCheckFile(context)
+                _uiState.update {
+                    it.copy(
+                        eicarSampleActive = true,
+                        scanProgress = ScanProgressState.Preparing(ScanMode.CUSTOM, "Running YARA-X engine health check…")
+                    )
+                }
+                val currentSettings = prefsManager.settingsFlow.first()
+                val plan = ScanPlanner.buildSingleFilePlan(context, sample)
+                val result = scannerEngine.scan(
+                    mode = ScanMode.CUSTOM,
+                    plan = plan,
+                    ignoredPaths = emptySet(),
+                    scanArchives = true,
+                    detectPua = true,
+                    fastScan = false,
+                    useRootIfAvailable = currentSettings.useRootIfAvailable,
+                    onProgress = { progress -> _uiState.update { it.copy(scanProgress = progress) } }
                 )
+                persistScanResult(result)
+                _uiState.update {
+                    it.copy(
+                        eicarSampleActive = false,
+                        scanProgress = ScanProgressState.Idle,
+                        lastCompletedResult = result,
+                        showingScanResultBanner = true,
+                        statusSnackbar = when (result.status) {
+                            ScanOutcome.CLEAN -> "Health check passed: VirusTotal YARA-X engine and bundled rules are working properly."
+                            ScanOutcome.ERROR -> result.errorMessage ?: "Health check could not execute."
+                            else -> "Health check finished (${result.status.name.lowercase()})."
+                        }
+                    )
+                }
+                refreshEnvironmentAndDatabase()
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        eicarSampleActive = false,
+                        scanProgress = ScanProgressState.Idle,
+                        statusSnackbar = "Health check failed: ${t.message ?: t.javaClass.simpleName}"
+                    )
+                }
+            } finally {
+                MalwareScannerEngine.removeSelfCheckFile(context)
             }
-            val currentSettings = prefsManager.settingsFlow.first()
-            val plan = ScanPlanner.buildSingleFilePlan(context, sample)
-            val result = scannerEngine.scan(
-                mode = ScanMode.CUSTOM,
-                plan = plan,
-                ignoredPaths = emptySet(),
-                scanArchives = true,
-                detectPua = true,
-                fastScan = false,
-                useRootIfAvailable = currentSettings.useRootIfAvailable,
-                onProgress = { progress -> _uiState.update { it.copy(scanProgress = progress) } }
-            )
-            persistScanResult(result)
-            MalwareScannerEngine.removeSelfCheckFile(context)
-            _uiState.update {
-                it.copy(
-                    eicarSampleActive = false,
-                    scanProgress = ScanProgressState.Idle,
-                    lastCompletedResult = result,
-                    showingScanResultBanner = true,
-                    statusSnackbar = when (result.status) {
-                        ScanOutcome.CLEAN -> "Health check passed: VirusTotal YARA-X engine and custom_rules.yar are working properly."
-                        ScanOutcome.ERROR -> result.errorMessage ?: "Health check could not execute."
-                        else -> "Health check finished (${result.status.name.lowercase()})."
-                    }
-                )
-            }
-            refreshEnvironmentAndDatabase()
         }
     }
 
@@ -795,6 +816,7 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
     fun dismissRemovalSummary() { _uiState.update { it.copy(removalSummary = null) } }
     fun dismissScanResultBanner() { _uiState.update { it.copy(showingScanResultBanner = false) } }
     fun consumeSnackbar() { _uiState.update { it.copy(statusSnackbar = null) } }
+    fun showMessage(message: String) { _uiState.update { it.copy(statusSnackbar = message) } }
 
     fun setAutoUpdate(enabled: Boolean) {
         viewModelScope.launch {

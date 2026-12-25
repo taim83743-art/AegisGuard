@@ -26,6 +26,8 @@ object RuntimeAssetsManager {
 
     const val BUNDLED_RULES_ASSET_PATH = "customrules/custom_rules.yar"
     const val BUNDLED_META_ASSET_PATH = "customrules/rules_meta.properties"
+    const val BUNDLED_EXTRA_RULES_FILE_NAME = "eicar_and_mobile.yar"
+    const val BUNDLED_EXTRA_RULES_ASSET_PATH = "customrules/eicar_and_mobile.yar"
     const val USER_CLEARED_MARKER_FILE = ".user_cleared"
 
     private const val COPY_BUFFER_SIZE = 32_768
@@ -122,10 +124,16 @@ object RuntimeAssetsManager {
         cleanupTempFiles(rulesDir)
 
         val customRulesFile = File(rulesDir, CUSTOM_RULES_FILE_NAME)
+        val extraRulesFile = File(rulesDir, BUNDLED_EXTRA_RULES_FILE_NAME)
         val marker = File(rulesDir, USER_CLEARED_MARKER_FILE)
         val hasAnyRules = getAllRuleFiles(rulesDir).isNotEmpty()
-        if (!hasAnyRules && !marker.exists() && !customRulesFile.exists()) {
-            copyBundledCoreRulesLocked(context, rulesDir)
+        if (!marker.exists()) {
+            if (!hasAnyRules && !customRulesFile.exists()) {
+                copyBundledCoreRulesLocked(context, rulesDir)
+            }
+            if (!extraRulesFile.exists() || extraRulesFile.length() == 0L) {
+                copyBundledExtraRulesLocked(context, rulesDir)
+            }
         }
     }
 
@@ -140,7 +148,9 @@ object RuntimeAssetsManager {
         File(rulesDir, USER_CLEARED_MARKER_FILE).delete()
         File(rulesDir, COMPILED_CACHE_FILE_NAME).delete()
         invalidateEngineCache()
-        return copyBundledCoreRulesLocked(context, rulesDir)
+        val coreOk = copyBundledCoreRulesLocked(context, rulesDir)
+        val extraOk = copyBundledExtraRulesLocked(context, rulesDir)
+        return coreOk && extraOk
     }
 
     @Synchronized
@@ -199,6 +209,39 @@ object RuntimeAssetsManager {
         } catch (_: Exception) {
             tmpRules.delete()
             tmpMeta.delete()
+            false
+        }
+    }
+
+    @Synchronized
+    private fun copyBundledExtraRulesLocked(context: Context, rulesDir: File): Boolean {
+        val destFile = File(rulesDir, BUNDLED_EXTRA_RULES_FILE_NAME)
+        val tmpFile = File(rulesDir, "$BUNDLED_EXTRA_RULES_FILE_NAME.tmp")
+        return try {
+            context.assets.open(BUNDLED_EXTRA_RULES_ASSET_PATH).use { input ->
+                FileOutputStream(tmpFile).use { output ->
+                    val buf = ByteArray(COPY_BUFFER_SIZE)
+                    var read: Int
+                    while (input.read(buf).also { read = it } != -1) {
+                        output.write(buf, 0, read)
+                    }
+                    output.fd.sync()
+                }
+            }
+            if (!tmpFile.isFile || tmpFile.length() == 0L) {
+                tmpFile.delete()
+                return false
+            }
+            if (!tmpFile.renameTo(destFile)) {
+                destFile.delete()
+                if (!tmpFile.renameTo(destFile)) {
+                    tmpFile.copyTo(destFile, overwrite = true)
+                    tmpFile.delete()
+                }
+            }
+            true
+        } catch (_: Exception) {
+            tmpFile.delete()
             false
         }
     }

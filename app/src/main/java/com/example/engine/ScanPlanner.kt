@@ -51,13 +51,17 @@ object ScanPlanner {
             skippedReason = "Full device storage access is not granted. Only accessible public folders and installed apps can be scanned."
         }
 
+        val visitedDirs = HashSet<String>()
         for (dir in targetDirs) {
             val stats = collectPath(
+                context = context,
                 file = dir,
                 items = items,
                 seenPaths = seenPaths,
+                visitedDirs = visitedDirs,
                 excludedRoots = excludedRoots,
-                maxFiles = maxFilesLimit
+                maxFiles = maxFilesLimit,
+                depth = 0
             )
             totalBytes += stats.bytes
             fileCount += stats.filesAdded
@@ -87,6 +91,9 @@ object ScanPlanner {
         }
         if (!file.canRead()) {
             return ScanPlan(emptyList(), 0L, 0, 0, 1, "Target file is not readable.")
+        }
+        if (ThreatClassifier.isSelfAppOrFile(context, null, file.absolutePath)) {
+            return ScanPlan(emptyList(), 0L, 0, 0, 0, "Skipped AegisGuard application file.")
         }
         val size = file.length().coerceAtLeast(1L)
         return ScanPlan(
@@ -181,33 +188,43 @@ object ScanPlanner {
     }
 
     private fun collectPath(
+        context: Context,
         file: File,
         items: MutableList<ScanItem>,
         seenPaths: MutableSet<String>,
+        visitedDirs: MutableSet<String>,
         excludedRoots: Set<String>,
-        maxFiles: Int
+        maxFiles: Int,
+        depth: Int
     ): CollectionStats {
-        if (items.size >= maxFiles) return CollectionStats()
-        if (!file.exists()) return CollectionStats()
-        val abs = file.absolutePath
+        if (items.size >= maxFiles || depth > MAX_SCAN_DEPTH) return CollectionStats()
+        val exists = runCatching { file.exists() }.getOrDefault(false)
+        if (!exists) return CollectionStats()
+        val abs = runCatching { file.absolutePath }.getOrNull() ?: return CollectionStats(inaccessible = 1)
         if (isExcluded(abs, excludedRoots)) return CollectionStats()
+        if (ThreatClassifier.isSelfAppOrFile(context, null, abs)) return CollectionStats()
 
-        if (!file.canRead()) {
+        val canRead = runCatching { file.canRead() }.getOrDefault(false)
+        if (!canRead) {
             return CollectionStats(inaccessible = 1)
         }
 
-        if (file.isDirectory) {
+        val isDir = runCatching { file.isDirectory }.getOrDefault(false)
+        if (isDir) {
             // Skip Android/data and Android/obb unless root-assisted scanning handles them
             if (abs.contains("/Android/data") || abs.contains("/Android/obb")) {
                 return CollectionStats(inaccessible = 1)
             }
-            val children = file.listFiles() ?: return CollectionStats(inaccessible = 1)
+            val canonDir = runCatching { file.canonicalPath }.getOrDefault(abs)
+            if (!visitedDirs.add(canonDir)) return CollectionStats()
+
+            val children = runCatching { file.listFiles() }.getOrNull() ?: return CollectionStats(inaccessible = 1)
             var added = 0
             var bytes = 0L
             var inaccessible = 0
             for (child in children) {
                 if (items.size >= maxFiles) break
-                val childStats = collectPath(child, items, seenPaths, excludedRoots, maxFiles)
+                val childStats = collectPath(context, child, items, seenPaths, visitedDirs, excludedRoots, maxFiles, depth + 1)
                 added += childStats.filesAdded
                 bytes += childStats.bytes
                 inaccessible += childStats.inaccessible
@@ -216,14 +233,21 @@ object ScanPlanner {
         }
 
         if (!seenPaths.add(abs)) return CollectionStats()
-        val size = file.length().coerceAtLeast(1L)
-        items.add(ScanItem(path = abs, sizeBytes = size, modifiedAt = file.lastModified()))
+        val size = runCatching { file.length().coerceAtLeast(1L) }.getOrDefault(1L)
+        val mod = runCatching { file.lastModified() }.getOrDefault(0L)
+        items.add(ScanItem(path = abs, sizeBytes = size, modifiedAt = mod))
         return CollectionStats(filesAdded = 1, bytes = size)
     }
+
+    private const val MAX_SCAN_DEPTH = 24
 
     private fun buildExcludedRoots(context: Context): Set<String> = buildSet {
         add(RuntimeAssetsManager.getQuarantineDir(context).absolutePath)
         add(RuntimeAssetsManager.getYaraRulesDir(context).absolutePath)
+        context.applicationInfo.sourceDir?.takeIf { it.isNotBlank() }?.let { add(it) }
+        context.applicationInfo.publicSourceDir?.takeIf { it.isNotBlank() }?.let { add(it) }
+        context.applicationInfo.splitSourceDirs?.forEach { if (!it.isNullOrBlank()) add(it) }
+        context.applicationInfo.splitPublicSourceDirs?.forEach { if (!it.isNullOrBlank()) add(it) }
         HoneypotManager.getDecoyDirectories(context).forEach { add(it.absolutePath) }
     }
 

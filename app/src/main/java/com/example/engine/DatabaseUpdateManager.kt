@@ -345,8 +345,11 @@ class DatabaseUpdateManager(private val context: Context) {
                 success = true,
                 updated = true,
                 upToDate = false,
-                summary = "Restored ${status.totalSignatures} built-in YARA-Forge Core rules",
-                changedComponents = listOf(RuntimeAssetsManager.CUSTOM_RULES_FILE_NAME)
+                summary = "Restored ${status.totalSignatures} built-in rules (${status.customRuleFiles} files)",
+                changedComponents = listOf(
+                    RuntimeAssetsManager.CUSTOM_RULES_FILE_NAME,
+                    RuntimeAssetsManager.BUNDLED_EXTRA_RULES_FILE_NAME
+                )
             )
         } else {
             DbUpdateResult(

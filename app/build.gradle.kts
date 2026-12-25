@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.aegisguard.krtvqp"
     minSdk = 24
     targetSdk = 37
-    versionCode = 4
-    versionName = "1.2.0"
+    versionCode = 6
+    versionName = "1.4.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

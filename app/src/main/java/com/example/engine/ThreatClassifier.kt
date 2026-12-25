@@ -134,6 +134,85 @@ object ThreatClassifier {
         )
     }
 
+    /**
+     * Pure decision helper that identifies AegisGuard's own package, APK/split APKs,
+     * and internal data/rules directories so the app never flags itself as malware.
+     * Deliberately allows explicit self-check verification samples and in-flight download snapshots.
+     */
+    fun isSelfAppOrFileDecision(
+        selfPackageName: String,
+        targetPackageName: String?,
+        filePath: String?,
+        selfSourceDirs: Set<String>,
+        selfInternalDirs: Set<String>
+    ): Boolean {
+        if (!targetPackageName.isNullOrBlank() && targetPackageName == selfPackageName) {
+            return true
+        }
+        if (filePath.isNullOrBlank()) return false
+
+        val normalized = runCatching { File(filePath).canonicalPath }.getOrDefault(filePath)
+        val rawName = File(normalized).name
+
+        // Allow explicit benign health-check samples and temporary download snapshots.
+        if (normalized.contains("/verification_sample/") && rawName == "engine_health_check.txt") {
+            return false
+        }
+        if (rawName.startsWith("inflight_snap_") && normalized.contains("/cache/")) {
+            return false
+        }
+
+        if (selfSourceDirs.any { src ->
+                val canonSrc = src.trimEnd('/')
+                canonSrc.isNotEmpty() && (normalized == canonSrc || normalized.startsWith("$canonSrc/"))
+            }
+        ) {
+            return true
+        }
+
+        if (selfInternalDirs.any { dir ->
+                val canonDir = dir.trimEnd('/')
+                canonDir.isNotEmpty() && (normalized == canonDir || normalized.startsWith("$canonDir/"))
+            }
+        ) {
+            return true
+        }
+
+        if (normalized.contains("/Android/data/$selfPackageName/") ||
+            normalized.endsWith("/Android/data/$selfPackageName")
+        ) {
+            return true
+        }
+
+        return false
+    }
+
+    fun isSelfAppOrFile(
+        context: Context,
+        packageName: String?,
+        filePath: String?
+    ): Boolean {
+        val appInfo = context.applicationInfo
+        val sourceDirs = buildSet {
+            appInfo.sourceDir?.takeIf { it.isNotBlank() }?.let { add(it); runCatching { add(File(it).canonicalPath) } }
+            appInfo.publicSourceDir?.takeIf { it.isNotBlank() }?.let { add(it); runCatching { add(File(it).canonicalPath) } }
+            appInfo.splitSourceDirs?.forEach { if (!it.isNullOrBlank()) { add(it); runCatching { add(File(it).canonicalPath) } } }
+            appInfo.splitPublicSourceDirs?.forEach { if (!it.isNullOrBlank()) { add(it); runCatching { add(File(it).canonicalPath) } } }
+        }
+        val internalDirs = buildSet {
+            context.filesDir?.let { add(it.absolutePath); runCatching { add(it.canonicalPath) } }
+            context.cacheDir?.let { add(it.absolutePath); runCatching { add(it.canonicalPath) } }
+            appInfo.dataDir?.takeIf { it.isNotBlank() }?.let { add(it); runCatching { add(File(it).canonicalPath) } }
+        }
+        return isSelfAppOrFileDecision(
+            selfPackageName = context.packageName,
+            targetPackageName = packageName,
+            filePath = filePath,
+            selfSourceDirs = sourceDirs,
+            selfInternalDirs = internalDirs
+        )
+    }
+
     fun classify(
         signature: String,
         filePath: String,

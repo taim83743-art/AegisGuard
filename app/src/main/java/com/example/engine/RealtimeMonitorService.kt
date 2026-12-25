@@ -100,15 +100,17 @@ class RealtimeMonitorService : Service() {
             .setContentIntent(openIntent)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
         }
     }
 
@@ -164,6 +166,7 @@ class RealtimeMonitorService : Service() {
         if (relativePath.isNullOrBlank()) return
         val file = File(dir, relativePath)
         if (HoneypotManager.isInsideDecoyDirectory(this, file.absolutePath)) return
+        if (ThreatClassifier.isSelfAppOrFile(this, null, file.absolutePath)) return
 
         if (file.isDirectory) {
             if ((event and FileObserver.CREATE) != 0) {
@@ -355,6 +358,7 @@ class RealtimeMonitorService : Service() {
 
         val validItems = paths.mapNotNull { path ->
             if (HoneypotManager.isInsideDecoyDirectory(this, path)) return@mapNotNull null
+            if (ThreatClassifier.isSelfAppOrFile(this, null, path)) return@mapNotNull null
             val f = File(path)
             if (f.isFile && f.canRead() && f.length() > 0L) {
                 ScanItem(
