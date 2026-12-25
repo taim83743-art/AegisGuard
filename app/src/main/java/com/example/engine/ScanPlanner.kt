@@ -3,12 +3,14 @@ package com.example.engine
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Environment
+import android.provider.DocumentsContract
 import java.io.File
 
 /**
- * Builds honest, scoped-storage-compliant scan plans for accessible device files
- * and installed application APKs. Counts inaccessible entries transparently.
+ * Builds honest, scoped-storage-compliant scan plans for accessible device files,
+ * SAF custom document trees, and installed application APKs.
  */
 object ScanPlanner {
 
@@ -29,13 +31,13 @@ object ScanPlanner {
 
         val targetDirs: List<File> = when (mode) {
             ScanMode.QUICK -> listOfNotNull(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                runCatching { Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS) }.getOrNull(),
+                runCatching { Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS) }.getOrNull(),
+                runCatching { Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES) }.getOrNull(),
                 RuntimeAssetsManager.getVerificationDir(context).takeIf { it.exists() }
             )
             ScanMode.FULL -> {
-                val root = Environment.getExternalStorageDirectory()
+                val root = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
                 listOfNotNull(
                     root,
                     RuntimeAssetsManager.getVerificationDir(context).takeIf { it.exists() }
@@ -82,6 +84,87 @@ object ScanPlanner {
             appCount = appCount,
             inaccessibleCount = inaccessibleCount,
             skippedReason = skippedReason
+        )
+    }
+
+    /**
+     * Traverses a Storage Access Framework (SAF) directory tree selected via `OpenDocumentTree`
+     * when direct filesystem access is unavailable or scoped by Android storage rules.
+     */
+    fun buildCustomTreePlan(
+        context: Context,
+        treeUri: Uri,
+        maxFilesLimit: Int = 25000
+    ): ScanPlan {
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+            ?: return ScanPlan(emptyList(), 0L, 0, 0, 1, "Selected folder URI is invalid or inaccessible.")
+
+        val items = ArrayList<ScanItem>()
+        val seenDocIds = HashSet<String>()
+        var totalBytes = 0L
+        var inaccessibleCount = 0
+
+        fun walkTree(parentDocId: String, parentLabel: String, depth: Int) {
+            if (items.size >= maxFilesLimit || depth > MAX_SCAN_DEPTH) return
+            if (!seenDocIds.add(parentDocId)) return
+
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+            val projection = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED
+            )
+
+            val cursorResult = runCatching {
+                context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                    val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+
+                    while (cursor.moveToNext() && items.size < maxFilesLimit) {
+                        val docId = if (idIdx >= 0) cursor.getString(idIdx) else null
+                        if (docId.isNullOrBlank()) continue
+                        val name = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty().ifBlank { docId } else docId
+                        val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx).orEmpty() else ""
+                        val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx).coerceAtLeast(1L) else 1L
+                        val mod = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
+                        val logicalPath = "$parentLabel/$name"
+
+                        if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                            walkTree(docId, logicalPath, depth + 1)
+                        } else {
+                            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                            items.add(
+                                ScanItem(
+                                    path = logicalPath,
+                                    sizeBytes = size,
+                                    modifiedAt = mod,
+                                    contentUri = docUri.toString()
+                                )
+                            )
+                            totalBytes += size
+                        }
+                    }
+                }
+            }
+            if (cursorResult.isFailure) {
+                inaccessibleCount++
+            }
+        }
+
+        walkTree(rootDocId, rootDocId.substringAfter(':', rootDocId).ifBlank { "CustomFolder" }, 0)
+
+        return ScanPlan(
+            items = items,
+            totalBytes = totalBytes,
+            fileCount = items.size,
+            appCount = 0,
+            inaccessibleCount = inaccessibleCount,
+            skippedReason = if (items.isEmpty() && inaccessibleCount == 0) "Selected folder is empty." else null
         )
     }
 

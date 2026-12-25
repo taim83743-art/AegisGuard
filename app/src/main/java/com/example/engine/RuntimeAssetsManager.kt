@@ -71,7 +71,7 @@ object RuntimeAssetsManager {
 
     fun hasAllFilesAccess(): Boolean =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Environment.isExternalStorageManager()
+            runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)
         } else {
             true
         }
@@ -299,7 +299,7 @@ object RuntimeAssetsManager {
             ignoringBatteryOptimizations = batteryUnrestricted,
             canDrawOverlays = overlaysAllowed,
             hasAllFilesAccess = allFiles,
-            nativeLibDir = context.applicationInfo.nativeLibraryDir,
+            nativeLibDir = runCatching { context.applicationInfo?.nativeLibraryDir }.getOrNull().orEmpty(),
             compatibilityNote = note
         )
     }

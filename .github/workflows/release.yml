@@ -290,7 +290,7 @@ jobs:
             dist/*.apk
             dist/*.sha256
           body: |
-            Automated Android Release APK for **AegisGuard** (Rust `egui 0.38` + custom Android `wgpu 30` Liquid Glass WGSL shaders inspired by `MasterKPG/rust-glass` v0.4.0, VirusTotal YARA-X v1.25.0 native engine for `arm64-v8a` & `x86_64`).
+            Automated Android Release APK for **AegisGuard** (Rust `egui 0.38` + `heonny/egui-glass` + custom Android `wgpu 30` Liquid Glass WGSL shaders inspired by `MasterKPG/rust-glass` v0.4.0, VirusTotal YARA-X v1.25.0 native engine for `arm64-v8a` & `x86_64`).
 
             ### What's New & Improvements in v1.4.0
             - **Native Rust UI with `egui 0.38` & Liquid Glass Shaders:** Adds a native Rust `wgpu 30` renderer (`libaegis_ui.so`) implementing refractive Liquid Glass optics, 9-tap tent-filter mip blur, RGB chromatic dispersion, specular rim lighting, and touch glow in custom Android WGSL shaders inspired by `MasterKPG/rust-glass` v0.4.0 (with an automatic Compose fallback when `libaegis_ui.so` is absent).

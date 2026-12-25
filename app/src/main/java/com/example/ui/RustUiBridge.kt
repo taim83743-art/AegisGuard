@@ -23,12 +23,8 @@ import android.view.Surface
 object RustUiBridge {
     private const val TAG = "RustUiBridge"
 
-    @Volatile
-    var isNativeLoaded: Boolean = false
-        private set
-
-    init {
-        isNativeLoaded = try {
+    val isNativeLoaded: Boolean by lazy {
+        try {
             System.loadLibrary("aegis_ui")
             true
         } catch (t: Throwable) {

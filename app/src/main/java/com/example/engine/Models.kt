@@ -65,7 +65,8 @@ data class ScanItem(
     val isApp: Boolean = false,
     val packageName: String? = null,
     val appLabel: String? = null,
-    val isSystemApp: Boolean = false
+    val isSystemApp: Boolean = false,
+    val contentUri: String? = null
 )
 
 data class ScanPlan(

@@ -25,30 +25,37 @@ class ScanForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureChannels(this)
-        when (intent?.action) {
-            ACTION_STOP -> {
-                runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
-                stopSelf()
-                return START_NOT_STICKY
+        val action = intent?.action
+        val statusText = intent?.getStringExtra(EXTRA_STATUS_TEXT) ?: "Scanning device for threats..."
+        val notification = buildNotification(statusText)
+        val startedFg = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
             }
-            else -> {
-                val statusText = intent?.getStringExtra(EXTRA_STATUS_TEXT) ?: "Scanning device for threats..."
-                val notification = buildNotification(statusText)
-                runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                        ServiceCompat.startForeground(
-                            this,
-                            NOTIFICATION_ID,
-                            notification,
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                        )
-                    } else {
-                        startForeground(NOTIFICATION_ID, notification)
-                    }
-                }
-            }
+            true
+        }.getOrDefault(false)
+
+        if (!startedFg || action == ACTION_STOP || pendingStop.getAndSet(false)) {
+            isForegroundActive.set(false)
+            runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+            stopSelf()
+            return START_NOT_STICKY
         }
+
+        isForegroundActive.set(true)
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        isForegroundActive.set(false)
+        super.onDestroy()
     }
 
     private fun buildNotification(text: String): Notification {
@@ -79,6 +86,10 @@ class ScanForegroundService : Service() {
         const val ACTION_UPDATE = "com.example.action.SCAN_UPDATE"
         const val ACTION_STOP = "com.example.action.SCAN_STOP"
         const val EXTRA_STATUS_TEXT = "extra_status_text"
+
+        private val isForegroundActive = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val pendingStart = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val pendingStop = java.util.concurrent.atomic.AtomicBoolean(false)
 
         fun ensureChannels(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -114,6 +125,8 @@ class ScanForegroundService : Service() {
         }
 
         fun updateStatus(context: Context, statusText: String) {
+            pendingStop.set(false)
+            pendingStart.set(true)
             val intent = Intent(context, ScanForegroundService::class.java).apply {
                 action = ACTION_UPDATE
                 putExtra(EXTRA_STATUS_TEXT, statusText)
@@ -124,12 +137,19 @@ class ScanForegroundService : Service() {
                 } else {
                     context.startService(intent)
                 }
+            }.onFailure {
+                pendingStart.set(false)
             }
         }
 
         fun stop(context: Context) {
-            runCatching {
-                context.stopService(Intent(context, ScanForegroundService::class.java))
+            pendingStop.set(true)
+            if (isForegroundActive.get() || !pendingStart.get()) {
+                pendingStart.set(false)
+                pendingStop.set(false)
+                runCatching {
+                    context.stopService(Intent(context, ScanForegroundService::class.java))
+                }
             }
         }
     }
