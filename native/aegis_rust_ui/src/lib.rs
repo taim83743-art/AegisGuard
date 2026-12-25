@@ -1,4 +1,5 @@
 pub mod app_ui;
+pub mod glass_engine;
 pub mod glass_renderer;
 pub mod models;
 

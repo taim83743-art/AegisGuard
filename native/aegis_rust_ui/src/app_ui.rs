@@ -88,30 +88,6 @@ impl AegisEguiApp {
         } else {
             BackdropTheme {
                 dark: false,
-                accent: [0.96, 0.42, 0.50],
-                secondary: [0.88, 0.66, 0.96],
-                base_top: [0.96, 0.90, 0.92],
-                base_bot: [0.92, 0.86, 0.92],
-            }
-        } else if scanning {
-            BackdropTheme {
-                dark: false,
-                accent: [0.32, 0.74, 0.98],
-                secondary: [0.34, 0.90, 0.78],
-                base_top: [0.86, 0.94, 0.99],
-                base_bot: [0.84, 0.92, 0.97],
-            }
-        } else if warning {
-            BackdropTheme {
-                dark: false,
-                accent: [0.98, 0.76, 0.36],
-                secondary: [0.96, 0.60, 0.44],
-                base_top: [0.98, 0.95, 0.88],
-                base_bot: [0.95, 0.90, 0.84],
-            }
-        } else {
-            BackdropTheme {
-                dark: false,
                 accent: [0.28, 0.86, 0.68],
                 secondary: [0.36, 0.68, 0.98],
                 base_top: [0.86, 0.95, 0.94],

@@ -1,0 +1,27 @@
+target/
+**/*.rs.bk
+*.orig
+*.patch
+*.diff
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# IDE & editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Temporary & build scratch
+/scratch/
+/tmp/
+*.log
+
+# Experimental shaders
+glass-core/src/renderer/glass_liquid.wgsl
+glass-core/src/renderer/glass_ui.wgsl
