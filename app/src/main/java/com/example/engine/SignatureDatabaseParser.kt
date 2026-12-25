@@ -10,10 +10,10 @@ import java.security.MessageDigest
  */
 object SignatureDatabaseParser {
 
-    val ALLOWED_RULE_EXTENSIONS = setOf("yar", "yara")
+    val ALLOWED_RULE_EXTENSIONS = setOf("yar", "yara", "zip")
 
     const val OFFICIAL_YARA_RULES_ZIP_URL =
-        "https://github.com/Yara-Rules/rules/archive/refs/heads/master.zip"
+        "https://github.com/YARAHQ/yara-forge/releases/latest/download/yara-forge-rules-core.zip"
 
     private val YARA_RULE_REGEX =
         Regex("""^\s*(?:private\s+|global\s+)?rule\s+[A-Za-z_][A-Za-z0-9_]*""", RegexOption.MULTILINE)
@@ -112,10 +112,12 @@ object SignatureDatabaseParser {
         )
     }
 
-    /** Validates a candidate `.yar` or `.yara` file (case-insensitive extension + valid rule syntax). */
+    /** Validates a candidate `.yar`, `.yara`, or `.zip` file (case-insensitive extension + valid rule syntax). */
     fun isValidImportCandidate(file: File): Boolean {
         if (!file.isFile || file.length() == 0L) return false
-        if (file.extension.lowercase() !in ALLOWED_RULE_EXTENSIONS) return false
+        val ext = file.extension.lowercase()
+        if (ext !in ALLOWED_RULE_EXTENSIONS) return false
+        if (ext == "zip") return true
         return countRulesInFile(file) > 0L
     }
 

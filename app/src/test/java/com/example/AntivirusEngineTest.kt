@@ -19,7 +19,11 @@ import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import com.example.engine.DatabaseUpdateManager
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -223,5 +227,105 @@ class AntivirusEngineTest {
             val text = String(bytes, Charsets.ISO_8859_1)
             assertFalse("Must never contain EICAR string", text.contains("EICAR-STANDARD"))
         }
+    }
+
+    @Test
+    fun recursiveArchiveUnpacker_extractsNestedZipUntilAccessingActualYarFile() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val updateMgr = DatabaseUpdateManager(context)
+
+        // Create an inner zip containing "packages/core/rules_core.yar"
+        val innerYarContent = """
+            rule Test_Android_Core : mobile {
+                strings:
+                    ${'$'}sig = "sample_malware_pattern"
+                condition:
+                    ${'$'}sig
+            }
+        """.trimIndent()
+
+        val innerZipBytes = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("packages/core/rules_core.yar"))
+                zos.write(innerYarContent.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+
+        // Create an outer zip containing the inner zip (nested archive)
+        val outerZipBytes = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("subfolder/inner_rules_archive.zip"))
+                zos.write(innerZipBytes)
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("readme.txt"))
+                zos.write("documentation".toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+
+        // Unpack recursively: must penetrate inner archive and extract actual rules_core.yar
+        val extracted = updateMgr.extractAllYarEntriesRecursively(outerZipBytes)
+        assertEquals(1, extracted.size)
+        assertEquals("packages/core/rules_core.yar", extracted[0].first)
+        val extractedContent = String(extracted[0].second, Charsets.UTF_8)
+        assertTrue(extractedContent.contains("rule Test_Android_Core"))
+        assertTrue(extractedContent.contains("sample_malware_pattern"))
+    }
+
+    @Test
+    fun yaraSanitizer_bypassesDotnetAndUnknownModulesCleanly() {
+        val context: Context = ApplicationProvider.getApplicationContext()
+        val updateMgr = DatabaseUpdateManager(context)
+
+        val rawRules = """
+            import "pe"
+            import "dotnet"
+            import "hash"
+
+            rule DotnetMalwareRule {
+                meta:
+                    description = "Requires dotnet module"
+                condition:
+                    dotnet.is_dotnet and dotnet.assembly.version.major == 4
+            }
+
+            rule PeStandardMalware {
+                meta:
+                    description = "Standard supported rule"
+                strings:
+                    ${'$'}a = "suspicious_payload"
+                condition:
+                    ${'$'}a and pe.is_pe
+            }
+        """.trimIndent()
+
+        val sanitized = updateMgr.sanitizeYaraRuleSource(rawRules)
+
+        // import "dotnet" must be commented out
+        assertTrue(sanitized.contains("// [AegisGuard Bypassed Import] import \"dotnet\";"))
+        // import "pe" and "hash" must remain intact
+        assertTrue(sanitized.contains("import \"pe\""))
+        assertTrue(sanitized.contains("import \"hash\""))
+
+        // DotnetMalwareRule must be converted to condition: false
+        assertTrue(sanitized.contains("rule DotnetMalwareRule {"))
+        assertTrue(sanitized.contains("condition:\n        false"))
+        assertFalse(sanitized.contains("dotnet.is_dotnet"))
+
+        // PeStandardMalware must remain fully intact
+        assertTrue(sanitized.contains("rule PeStandardMalware {"))
+        assertTrue(sanitized.contains("\$a and pe.is_pe"))
+    }
+
+    @Test
+    fun zipExtension_isAllowedAndValidImportCandidate() {
+        assertTrue(SignatureDatabaseParser.ALLOWED_RULE_EXTENSIONS.contains("zip"))
+        val zipCandidate = File(tempFolder.root, "yara-forge-rules-core.zip").apply {
+            writeBytes(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x00, 0x00))
+        }
+        assertTrue(SignatureDatabaseParser.isValidImportCandidate(zipCandidate))
     }
 }

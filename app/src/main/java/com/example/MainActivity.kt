@@ -90,6 +90,7 @@ import com.example.ui.screens.ActiveScanScreen
 import com.example.ui.screens.ActivityScreen
 import com.example.ui.screens.DatabaseScreen
 import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.RulesDownloadingScreen
 import com.example.ui.screens.RulesSetupGateScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.ThreatRemovalConfirmationDialog
@@ -216,10 +217,16 @@ private fun AegisGuardRoot(viewModel: AntivirusViewModel) {
     val isScanning = uiState.scanProgress !is ScanProgressState.Idle
 
     if (isRulesGateActive) {
-        BackHandler(enabled = uiState.rulesImportErrorDetail == null) {
+        BackHandler(enabled = uiState.rulesImportErrorDetail == null && !uiState.isUpdatingDb) {
             // Mandatory full-screen YARA-X rules gate: block bypassing back into the app.
         }
-        if (uiState.isCheckingInitialRules) {
+        if (uiState.isUpdatingDb) {
+            RulesDownloadingScreen(
+                uiState = uiState,
+                onCancelToManualImport = { viewModel.cancelInitialDownloadToManual() },
+                modifier = Modifier.fillMaxSize()
+            )
+        } else if (uiState.isCheckingInitialRules) {
             Surface(
                 modifier = Modifier.fillMaxSize(),
                 color = MaterialTheme.colorScheme.background
@@ -242,6 +249,7 @@ private fun AegisGuardRoot(viewModel: AntivirusViewModel) {
         } else {
             RulesSetupGateScreen(
                 uiState = uiState,
+                onDownloadCoreRules = { viewModel.downloadCoreRulesAutomatically(force = true) },
                 onImportYarRules = { dbImportLauncher.launch(arrayOf("*/*")) },
                 onOpenGitHubRulesSearch = {
                     val searchIntent = Intent(

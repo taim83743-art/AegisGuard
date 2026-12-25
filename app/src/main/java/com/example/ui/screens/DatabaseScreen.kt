@@ -200,7 +200,7 @@ fun DatabaseScreen(
                                 text = when {
                                     uiState.isUpdatingDb -> "Validating…"
                                     dbStatus.isReady -> "Replace / Import New Rules"
-                                    else -> "Import YARA Rules (.yar)"
+                                    else -> "Import YARA Rules (.yar / .zip)"
                                 },
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold

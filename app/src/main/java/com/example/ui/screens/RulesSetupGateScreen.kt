@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -63,6 +64,7 @@ import com.example.ui.theme.LocalSecurityColors
 @Composable
 fun RulesSetupGateScreen(
     uiState: AntivirusUiState,
+    onDownloadCoreRules: () -> Unit = {},
     onImportYarRules: () -> Unit,
     onOpenGitHubRulesSearch: () -> Unit,
     modifier: Modifier = Modifier
@@ -208,20 +210,20 @@ fun RulesSetupGateScreen(
                     SetupInstructionStep(
                         stepNumber = 3,
                         icon = Icons.Rounded.FolderOpen,
-                        title = "Extract & keep entering folders inside",
-                        body = "Extract the .zip archive and keep opening the folders inside it until you find the .yar (or .yara) rules file."
+                        title = "Automatic recursive unpacking",
+                        body = "You can directly select the downloaded .zip archive or extracted .yar file. AegisGuard unpacks any nested zip archives and subfolders automatically until it reaches the actual .yar rules."
                     )
                     SetupInstructionStep(
                         stepNumber = 4,
                         icon = Icons.Rounded.ContentCopy,
-                        title = "Copy & paste into Downloads or Internal Storage",
-                        body = "Copy the .yar file and paste it into your Downloads folder or Internal Storage so it is easy to select."
+                        title = "Save into Downloads or select .zip directly",
+                        body = "Save the downloaded release archive or .yar file into your Downloads folder so it is quick to select."
                     )
                     SetupInstructionStep(
                         stepNumber = 5,
                         icon = Icons.Rounded.Shield,
-                        title = "Return to AegisGuard & import it",
-                        body = "Come back to AegisGuard, tap Import YARA Rules (.yar) below, and select the .yar file from the folder where you saved it."
+                        title = "Import it or download automatically",
+                        body = "Tap Import Local YARA Rules (.yar / .zip) below, or tap Download Core Rules to automatically fetch, unpack, and install straight into /files/customrules/."
                     )
                 }
             }
@@ -284,20 +286,38 @@ fun RulesSetupGateScreen(
             }
 
             Button(
-                onClick = onImportYarRules,
+                onClick = onDownloadCoreRules,
                 enabled = !uiState.isUpdatingDb,
                 shapes = expressiveButtonShapes(),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(64.dp)
-                    .testTag("import_rules_gate_button")
+                    .testTag("download_core_rules_gate_button")
             ) {
-                Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(24.dp))
+                Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(24.dp))
                 Spacer(modifier = Modifier.width(10.dp))
                 Text(
-                    text = if (uiState.isUpdatingDb) "Validating Rules…" else "Import YARA Rules (.yar)",
+                    text = "Download Core Rules from Server",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
+                )
+            }
+
+            OutlinedButton(
+                onClick = onImportYarRules,
+                enabled = !uiState.isUpdatingDb,
+                shapes = expressiveButtonShapes(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(54.dp)
+                    .testTag("import_rules_gate_button")
+            ) {
+                Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(22.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Import Local YARA Rules (.yar / .zip)",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold
                 )
             }
 

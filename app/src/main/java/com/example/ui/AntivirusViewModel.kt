@@ -145,6 +145,12 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
         runCatching { Shizuku.addRequestPermissionResultListener(shizukuPermissionListener) }
         refreshEnvironmentAndDatabase()
         viewModelScope.launch(Dispatchers.IO) {
+            val rulesDir = RuntimeAssetsManager.getYaraRulesDir(context)
+            val initialStatus = SignatureDatabaseParser.inspectLocalDatabase(rulesDir)
+            if (!initialStatus.isReady) {
+                downloadCoreRulesAutomatically()
+            }
+
             val current = prefsManager.settingsFlow.first()
             if (current.backgroundMonitorEnabled) {
                 RealtimeMonitorService.start(context)
@@ -463,6 +469,49 @@ class AntivirusViewModel(application: Application) : AndroidViewModel(applicatio
                 )
             }
         }
+    }
+
+    fun downloadCoreRulesAutomatically(force: Boolean = false) {
+        if (_uiState.value.isUpdatingDb && !force) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update {
+                it.copy(
+                    isUpdatingDb = true,
+                    updateFeedbackMessage = null,
+                    updateFeedbackIsError = false,
+                    dbUpdateProgress = DbUpdateProgress.Checking("Connecting to YARA-Forge Core…")
+                )
+            }
+            val result = dbUpdater.updateFromMirror(
+                wifiOnly = false,
+                onProgress = { prog -> _uiState.update { it.copy(dbUpdateProgress = prog) } }
+            )
+            if (result.updated) {
+                dao.clearCleanCache()
+            }
+            prefsManager.recordUpdateCheck(
+                timestamp = System.currentTimeMillis(),
+                succeeded = result.success,
+                error = result.errorDetail
+            )
+            val updatedDbStatus = SignatureDatabaseParser.inspectLocalDatabase(RuntimeAssetsManager.getYaraRulesDir(context))
+            val diag = RuntimeAssetsManager.getDiagnostics(context)
+            _uiState.update {
+                it.copy(
+                    isUpdatingDb = false,
+                    dbUpdateProgress = DbUpdateProgress.Idle,
+                    dbStatus = updatedDbStatus,
+                    diagnostics = diag,
+                    updateFeedbackMessage = if (result.success) result.summary else "${result.summary}: ${result.errorDetail.orEmpty()}",
+                    updateFeedbackIsError = !result.success,
+                    statusSnackbar = result.summary
+                )
+            }
+        }
+    }
+
+    fun cancelInitialDownloadToManual() {
+        _uiState.update { it.copy(isUpdatingDb = false, dbUpdateProgress = DbUpdateProgress.Idle) }
     }
 
     fun importLocalDatabase(uri: Uri) {

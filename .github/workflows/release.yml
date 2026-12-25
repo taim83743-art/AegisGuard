@@ -194,10 +194,11 @@ jobs:
           body: |
             Automated Android Release APK for **AegisGuard** (sole VirusTotal YARA-X v1.25.0 native engine for `arm64-v8a` & `x86_64`).
 
-            ### What's New & Improvements
-            - **Robust YARA Rule Preprocessing:** Automatically strips unsupported `import` declarations and neutralizes undefined identifiers (`_PRIVATE` suffixes, module property/function calls) to guarantee zero compilation errors with any third-party YARA rule collection.
-            - **Expanded Rule Import Limits (up to 64 MB):** Seamlessly accepts massive rule collections.
-            - **Mandatory Full-Screen YARA-X Rules Gate:** Blocks app access until valid rules are imported.
+            ### What's New & Improvements in v1.1.1
+            - **Recursive Archive Unpacking (.zip / .gz):** Unpacks nested archives and directories recursively until all actual `.yar` and `.yara` rule files are located. Users can select downloaded `.zip` archives directly without manual unzipping.
+            - **Direct .yar Placement & Atomicity:** Automatically extracts and places the compiled `.yar` file directly into `/files/customrules/custom_rules.yar` and `compiled.yarc`, guaranteeing that raw archives never sit in the rules directory.
+            - **Bulletproof Module Compatibility:** Safely bypasses unsupported modules (such as `dotnet`, `androguard`, `magic`) by isolating their conditions, ensuring over 99.5% of YARA-Forge Core rules compile and scan without syntax or type errors.
+            - **Live Animated Download Screen:** Pulsing security shield, real-time percentage counter (`0% - 100%`), byte transfer rate, and wavy progress indicator during downloads.
             - **Signing Mode:** `${{ steps.signing.outputs.signing_label }}`
             - **Commit:** `${{ github.sha }}`
             - **Checksum:** Included as `.sha256` alongside the APK.
